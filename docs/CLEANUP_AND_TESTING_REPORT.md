@@ -1140,9 +1140,13 @@ was `test_entry_creation_from_search_e2e.py::test_create_entry_from_relation_sea
 prior full-suite run → context-dependent race. `_relations.html` is included
 unconditionally (`entry_form.html:138`) and its Alpine `addItem()` does not
 depend on ranges — the `FODC0002 Resource 'ranges.lift-ranges' not found`
-errors in the captured log were incidental noise (a stale ranges-DB name
-left in the ranges service cache by an earlier test; caught server-side,
-page rendered fine — worth a follow-up, but not the failure cause). The
+errors in the captured log were incidental noise, later root-caused (a
+`doc('ranges.lift-ranges')` probe in `dictionary_service.py` throws FODC0002
+whenever the optional dedicated ranges document is absent, and the connector
+misread that server-reported error as a lost connection — discarding a
+healthy connection and retrying. Caught server-side, page rendered fine, so
+not the failure cause; fixed separately with a `doc-available()` probe and
+marker-based connection-loss classification in `execute_query`). The
 failing branch was a **silent no-op click**: the test clicked
 `#add-relation-btn` as soon as `#entry-form` appeared in the server-rendered
 DOM — before Alpine bound `@click` — and under full-suite load hydration

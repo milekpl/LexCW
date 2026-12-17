@@ -349,8 +349,25 @@ class BaseXConnector:
                 except Exception:
                     pass
 
-                err_str = str(e)
-                if isinstance(e, (IOError, OSError)) or "Broken pipe" in err_str or "Connection reset" in err_str:
+                # The vendored BaseXClient raises plain IOError (== OSError in
+                # py3) for BOTH socket-level failures AND server-reported query
+                # errors (XQuery errors such as FODC0002 for a missing resource,
+                # 'Access Denied.', failed commands). Classifying every IOError
+                # as connection loss discarded a healthy connection — and paid a
+                # reconnect + query retry — for each benign error. Use the
+                # client's stable socket-failure markers instead (case-
+                # insensitive; raw sendall errors surface as "[Errno 32] Broken
+                # pipe" / "[Errno 104] Connection reset by peer" text).
+                err_str = str(e).lower()
+                _CONNECTION_LOST_MARKERS = (
+                    "connection closed by server",
+                    "socket error",
+                    "broken pipe",
+                    "connection reset",
+                    "timed out",
+                    "errno",
+                )
+                if any(marker in err_str for marker in _CONNECTION_LOST_MARKERS):
                     self.logger.warning("Connection lost, discarding...")
                     self._discard(conn)
                     # Detach the discarded connection: if the re-acquire below

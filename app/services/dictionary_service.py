@@ -651,7 +651,16 @@ class DictionaryService:
 
         # Fallback: check for a dedicated ranges document using '.lift-ranges'
         try:
-            if connector.execute_query(f"exists(doc('ranges.lift-ranges')//lift-ranges)"):
+            # doc-available() short-circuits: bare doc() on a missing resource
+            # throws [FODC0002] (BaseXClient surfaces it as IOError), which used
+            # to cost a discard/reconnect cycle per probe. Also parse the
+            # boolean string — execute_query returns 'true'/'false' as text and
+            # a naive truthiness check would treat 'false' as True.
+            probe = connector.execute_query(
+                "doc-available('ranges.lift-ranges')"
+                " && exists(doc('ranges.lift-ranges')//lift-ranges)"
+            )
+            if str(probe).strip().lower() == 'true':
                 return ['ranges.lift-ranges']
         except Exception as e:
             self.logger.debug(f"Could not check for ranges.lift-ranges: {e}")
