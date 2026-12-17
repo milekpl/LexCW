@@ -760,3 +760,55 @@ flash + happy path (mapping created via service, entries imported); smoke loads 
 **Verification:** import-pipelines e2e **11/11** (17.7 s); regression pair
 (annotation + lift-import fixes + workset) **60 passed / 1 skipped**; full unit
 suite xdist: **2526 passed, 6 skipped, 59.5 s**.
+
+### Round 8 — E2E coverage proposals #4–#6 + the e2e auth-infra pattern (future test authors: read this)
+
+**Proposal #4 — user management e2e** (`tests/e2e/test_user_management_e2e.py`,
+commit `fc22a412`, 19 tests): list anon 401 / non-admin 403 / admin shape;
+detail self vs redacted-other vs 404; update self-persists / cross-user 403;
+deactivation blocks fresh login, reactivate restores; search validation;
+per-user projects admin-any/other-403/anon-401.
+
+**Proposal #5 — export pipelines e2e** (`tests/e2e/test_export_api_e2e.py`,
+commit `ca31650e`, 15 tests): LIFT export → download → archive contains entry
+IDs; HTML export; export info endpoints; 404 + path-traversal rejection;
+search-results export (json/csv/validation); `/export` UI flows.
+
+**Proposal #6 — API keys + project management e2e**
+(`tests/e2e/test_api_keys_projects_e2e.py`, 18 tests): scope catalogue
+(`GET /api/keys/scopes` lists the enforced `profiles:read/write`); key CRUD
+(201 shape `raw_key`/`key_prefix==raw_key[:11]`, validation 400s, unknown
+project 404, non-admin 403 `Not authorized for this project`); list never
+leaks `raw_key`/`key_hash`; revoke → `is_active:false` → reactivate; Bearer
+auth matrix (scoped 200, wrong scope 403 `insufficient_scope`, invalid key
+401 `invalid_api_key`, no credentials 401 `authentication_required`,
+revoked→401→reactivate→200); project create (validation 400) → select
+(302 `/`) → delete roundtrip w/ DB-level cleanup assertion; delete 404;
+non-admin delete denied; members shape; check-access gate.
+
+**E2E auth-infra pattern (applies to every requests-based e2e file):**
+`tests/e2e/conftest.py:607` autouse fixture `authenticated_requests`
+monkeypatches `requests.Session.request` and injects the admin `e2e_tester`
+cookies into **every** call to the app unless the caller passes an explicit
+`cookies=` kwarg. Consequences, all hit while building #6:
+1. "Anonymous" tests must pass `cookies={}` per the fixture's documented
+   escape hatch (here: an `_AnonSession` wrapper).
+2. "Non-admin user" tests are silently **admin** through the funnel — the
+   assertion call must bypass it (`session.send(session.prepare_request(...),
+   allow_redirects=False)`; following redirects lands on the login page and
+   masks the real outcome).
+3. The e2e app runs the auth gate (`app/auth_gate.py:72`) with
+   `ALLOW_REGISTRATION` **off** (fail-closed default): an anonymous
+   `/auth/register` POST is bounced to `/auth/login?next=…`. To create a
+   throwaway non-admin user, monkeypatch `ALLOW_REGISTRATION=True` (pattern:
+   `test_auth_registration_reset_e2e.py:46`) and register through the _raw
+   bypass — the register route redirects already-logged-in visitors
+   (`auth_routes.py:103`) without creating a user.
+4. The global 404 handler (`app/__init__.py:479`) returns
+   `{"error": "Not found"}` — URL literals like `999_999_999` fail the
+   `<int:…>` converter and produce that generic 404 instead of the handler's
+   own `Project not found` / `API key not found` JSON.
+5. CSRF is inert in the e2e config (unprotected POSTs reach the routes), so
+   form/API POSTs need no token plumbing here.
+
+**Verification:** #6 18/18 (9.5 s, real server + BaseX); #4 19/19; #5 15/15.
