@@ -19,6 +19,21 @@ from unittest.mock import Mock, patch, MagicMock, mock_open
 import json
 
 
+@pytest.fixture(autouse=True)
+def _no_real_safety_backup(monkeypatch):
+    """Unit tests must never touch the real BaseX backup path.
+
+    import_lift(mode='replace') runs the A5 service-layer safety backup,
+    which would otherwise construct a real BaseXBackupManager and try to
+    export the production 'dictionary' database — racing under
+    pytest-xdist (same-second .part filenames collide) and polluting
+    instance/backups with fail sidecars.
+    """
+    from app.services.dictionary_service import DictionaryService
+    monkeypatch.setattr(DictionaryService, "_safety_backup_for_replace",
+                        lambda self, description: None)
+
+
 class TestLIFTImportReplaceModeProtection:
     """Test _import_lift_replace() protects existing data - component: dictionary_service"""
 

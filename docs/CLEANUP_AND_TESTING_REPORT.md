@@ -567,3 +567,43 @@ pass against the canonical dir — nothing referenced the orphan.
 **Post-cleanup verification:** `from app import create_app` imports OK; IPA service
 unit tests 10/10 pass against the canonical model dir; `.venv` and `instance/`
 untouched; disk free unchanged at 735 G (artifacts were small relative to FS).
+
+---
+
+## Round 4 — performance follow-ups (post-commit, verified)
+
+Follow-ups to Part 2, executed after commit `d34c62dd`:
+
+| # | Follow-up | Status | Result |
+|---|-----------|--------|--------|
+| 1 | WordNet corpus `lru_cache` | **already implemented** | `_build_wordnet_clsf` `@lru_cache(maxsize=2)` + `clear_wordnet_clsf_cache()` in `app/services/coverage_check/providers/wordnet_provider.py` |
+| 2 | Jest runner caching | **already implemented** | `tests/js_test_runner.py`: `lru_cache` version probe + cached runs + `clear_jest_run_cache()` |
+| 3 | Session-scoped `db_app` | **done this round** | `tests/unit/conftest.py`: new `_db_app_session` (session scope, app built once) + function-scoped `db_app` wrapper (fresh ctx + `drop_all`/`create_all` per test). 12 consumer files, 296 tests: **72.80 s → 17.20 s (4.2×)**; max per-test setup 3.59 s → 0.50 s |
+| 4 | pytest-xdist | **done this round** | Already declared `requirements.txt:21` (`pytest-xdist==3.9.0`) but missing from `.venv` — installed. Full unit suite `-n 8 --dist loadscope`: **2506 passed, 6 skipped in 48.15 s** (serial ≈ 5–6 min) |
+
+### Bug found & fixed during xdist verification — unit tests touching the real BaseX backup path
+
+`test_ranges_add_on_import.py::test_import_lift_adds_ranges` failed only under
+parallel runs (passed serially and alone under xdist). Root cause: the tests are
+fully mocked, but `import_lift(mode='replace')` runs the A5 service-layer safety
+backup `_safety_backup_for_replace` (`app/services/dictionary_service.py:4611`),
+which probes `OPEN dictionary` through the fake connector, succeeds, then builds a
+**real** `BaseXBackupManager` and tries to export the production `dictionary`
+database. Under xdist, two workers trigger the backup in the same second →
+identical `dictionary_backup_<YYYYmmdd_HHMMSS>.lift.part` filenames → one
+`os.rename` gets `ENOENT` → `DatabaseError` aborts the import → test fails.
+The same leak also polluted `instance/backups/` with `fail*.meta.json` sidecars
+from earlier serial runs (3 observed: 01:00, 07:37, 14:47 UTC — all removed).
+
+**Fix:** autouse `_no_real_safety_backup` fixture (no-ops
+`DictionaryService._safety_backup_for_replace`) added to the five leaking unit
+test files: `test_ranges_add_on_import.py`, `test_import_with_ranges_param.py`,
+`test_import_export_integrity.py`, `test_import_lift_drop_retry.py`,
+`test_drop_sessions_logging.py`. The dedicated A5 tests in
+`test_export_import_safety_fixes.py` already patch the manager themselves and
+were left untouched. Post-fix: 40/40 in the six affected files (1.37 s), full
+suite green with **0** fail sidecars before and after.
+
+**Usage:** `pytest tests/unit -n 8 --dist loadscope` (unit suite is mock-isolated
+and now parallel-safe). Integration/e2e suites stay serial (shared gold BaseX DB
+and per-test purge fixtures).

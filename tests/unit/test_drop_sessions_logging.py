@@ -9,6 +9,20 @@ import app.services.dictionary_service as dictionary_service
 from app.services.dictionary_service import DictionaryService
 
 
+@pytest.fixture(autouse=True)
+def _no_real_safety_backup(monkeypatch):
+    """Unit tests must never touch the real BaseX backup path.
+
+    import_lift(mode='replace') runs the A5 service-layer safety backup,
+    which would otherwise construct a real BaseXBackupManager and try to
+    export the production 'dictionary' database — racing under
+    pytest-xdist (same-second .part filenames collide) and polluting
+    instance/backups with fail sidecars.
+    """
+    monkeypatch.setattr(DictionaryService, "_safety_backup_for_replace",
+                        lambda self, description: None)
+
+
 class _RecordingNoSleepTime:
     """Stand-in for the stdlib ``time`` module inside ``dictionary_service``.
 

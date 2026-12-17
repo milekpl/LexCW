@@ -51,26 +51,52 @@ def isolate_cache(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, None
     CacheService.reset_singleton()
 
 
-@pytest.fixture
-def db_app() -> Generator[Flask, None, None]:
-    """Create Flask application for unit tests that need database access."""
+@pytest.fixture(scope="session")
+def _db_app_session() -> Generator[Flask, None, None]:
+    """One Flask testing app per pytest session.
+
+    ``create_app('testing')`` is expensive (lazy heavy imports, service
+    init, BaseX connect — seconds per call); repeating it per test used to
+    dominate ``db_app`` setup. The app object is shared; the function-scoped
+    :func:`db_app` wrapper pushes a fresh app context and resets DB state
+    per test (Flask-SQLAlchemy's scoped session requires the context to be
+    current, so it cannot be held open across fixture boundaries).
+    """
     from app import create_app
-    
+
     test_app = create_app('testing')
     test_app.config['TESTING'] = True
     test_app.config['WTF_CSRF_ENABLED'] = False
-    
+
     # The db is already initialized in create_app via init_app
-    # Just need to create application context
     with test_app.app_context():
         from app.models.workset_models import db
         db.create_all()
-        
-        yield test_app
-        
-        # Cleanup
+
+    yield test_app
+
+    with test_app.app_context():
         db.session.remove()
         db.drop_all()
+
+
+@pytest.fixture
+def db_app(_db_app_session: Flask) -> Generator[Flask, None, None]:
+    """Create Flask application for unit tests that need database access.
+
+    Backed by the session-scoped :func:`_db_app_session` app; each test gets
+    a fresh app context and a drop_all/create_all reset of the in-memory
+    SQLite (milliseconds), preserving the old fresh-per-test semantics
+    minus the app rebuild.
+    """
+    test_app = _db_app_session
+    with test_app.app_context():
+        from app.models.workset_models import db
+        db.session.remove()
+        db.drop_all()
+        db.create_all()
+
+        yield test_app
 
 
 @pytest.fixture
