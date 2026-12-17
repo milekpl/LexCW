@@ -2,8 +2,11 @@ import pytest
 import tempfile
 import os
 import sys
-from typing import Generator
+from typing import Generator, TYPE_CHECKING
 from flask import Flask
+
+if TYPE_CHECKING:
+    from app.services.dictionary_service import DictionaryService
 
 # Add the project root to the Python path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -17,10 +20,12 @@ from tests.test_db_safety_utils import generate_safe_db_name, is_safe_database_n
 # Ensure TEST_DB_NAME is set at import time for any tests that call create_app()
 # at module import time. This avoids race conditions where some test modules
 # instantiate the Flask app before session fixtures run.
+_IMPORT_TIME_TEST_DB: str | None = None
 if os.environ.get('TEST_DB_NAME') is None:
     try:
         # Generate a safe database name instead of a random one
         test_db = generate_safe_db_name('session')
+        _IMPORT_TIME_TEST_DB = test_db
         os.environ['TEST_DB_NAME'] = test_db
         # Also set BASEX_DATABASE so create_app('testing') picks the same name
         os.environ['BASEX_DATABASE'] = test_db
@@ -69,11 +74,16 @@ def basex_server():
     Keeps every database/index write in memory and starts once per session.
     Reuses an already-running BaseX (e.g. the dev server) when present.
     """
-    from tests.basex_test_utils import basex_server_context
+    from tests.basex_test_utils import basex_server_context, drop_test_db
     with basex_server_context() as started:
         if started:
             logger.info("Started in-memory BaseX server for test session")
         yield
+    # The import-time block above creates the session DB but nothing else
+    # owns its teardown — drop it here so normal runs don't leak it (the
+    # stale-DB sweeper in basex_server_context only catches SIGKILLed runs).
+    if _IMPORT_TIME_TEST_DB:
+        drop_test_db(_IMPORT_TIME_TEST_DB)
 
 
 @pytest.fixture(scope="function")

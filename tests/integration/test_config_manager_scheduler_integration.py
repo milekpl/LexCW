@@ -28,10 +28,3 @@ def test_update_current_settings_triggers_scheduler_sync(app, test_project, monk
 
         assert mock_scheduler.sync_backup_schedule.called
         mock_scheduler.sync_backup_schedule.assert_called_once_with(test_project.basex_db_name, new_backup)
-
-        # Restore original injector if we replaced it manually
-        try:
-            if 'original_injector' in locals():
-                app.injector = original_injector
-        except Exception:
-            pass

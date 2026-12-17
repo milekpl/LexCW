@@ -8,4 +8,6 @@ echo ""
 
 source .venv/bin/activate 2>/dev/null || true
 
-python -m pytest tests/integration/ -m integration --tb=no -q 2>&1 | tail -5
+# NB: no `-m integration` marker filter — only ~180 of 228 integration files
+# carry the marker, so filtering silently ran a subset of the suite.
+python -m pytest tests/integration/ --tb=no -q 2>&1 | tail -5

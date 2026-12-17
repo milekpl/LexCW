@@ -180,7 +180,12 @@ class BulkOperationsService:
                         'data': {'traits': entry.traits}
                     })
 
-                    # Record operation for undo/redo
+                    # Record operation for the audit log ONLY. Bulk
+                    # operations carry real restorable snapshots in the
+                    # BulkOperationSnapshot table (rollback service); the
+                    # thin {entry_id, trait, old/new} record here has no
+                    # restore logic, so it must not occupy the undo stack
+                    # (data-loss review fix A4/A5).
                     if self.history:
                         self.history.record_operation(
                             operation_type='bulk_trait_conversion',
@@ -190,7 +195,8 @@ class BulkOperationsService:
                                 'old_value': old_value,
                                 'new_value': to_trait
                             },
-                            entry_id=entry_id
+                            entry_id=entry_id,
+                            to_undo_stack=False,
                         )
                 else:
                     results.append({
@@ -257,7 +263,9 @@ class BulkOperationsService:
                         'data': {'grammatical_info': entry.grammatical_info}
                     })
 
-                    # Record operation for undo/redo
+                    # Record operation for the audit log ONLY (see note on
+                    # bulk_trait_conversion above): real snapshots live in
+                    # the BulkOperationSnapshot table.
                     if self.history:
                         self.history.record_operation(
                             operation_type='bulk_pos_update',
@@ -266,7 +274,8 @@ class BulkOperationsService:
                                 'old_value': old_pos,
                                 'new_value': pos_tag
                             },
-                            entry_id=entry_id
+                            entry_id=entry_id,
+                            to_undo_stack=False,
                         )
                 else:
                     results.append({
@@ -1416,10 +1425,19 @@ class BulkRollbackService:
     def rollback(self, bulk_op_id: str) -> dict:
         """Restore every entry snapshotted under *bulk_op_id*.
 
-        Returns dict with keys ``restored``, ``failed``, ``skipped``.
+        Snapshots are deleted ONLY for entries that were successfully
+        restored; snapshots of failed entries are preserved so the rollback
+        can be retried (data-loss review fix A5 — previously ALL snapshots
+        were deleted even when restores had failed, making recovery
+        impossible).
+
+        Returns dict with keys ``restored``, ``failed``, ``skipped``,
+        ``total``, ``failed_entry_ids``.
         """
         rows = self._get_snapshots(bulk_op_id)
         result = RollbackResult()
+        restored_ids: list[str] = []
+        failed_ids: list[str] = []
 
         for row in rows:
             entry_id = row['entry_id']
@@ -1428,6 +1446,7 @@ class BulkRollbackService:
             try:
                 self._restore_entry(snapshot)
                 result.restored += 1
+                restored_ids.append(entry_id)
                 logger.info('rollback: restored entry %s', entry_id)
             except LookupError:
                 result.skipped += 1
@@ -1436,22 +1455,38 @@ class BulkRollbackService:
                 logger.error('rollback: failed to restore entry %s: %s',
                              entry_id, exc)
                 result.failed += 1
+                failed_ids.append(entry_id)
 
-        # Clean up snapshots
-        self.delete_snapshots(bulk_op_id)
+        # Clean up snapshots for successfully restored entries only.
+        self.delete_snapshots(bulk_op_id, entry_ids=restored_ids)
 
         return {
             'restored': result.restored,
             'failed': result.failed,
             'skipped': result.skipped,
             'total': len(rows),
+            'failed_entry_ids': failed_ids,
         }
 
-    def delete_snapshots(self, bulk_op_id: str) -> None:
-        """Remove all snapshots for a bulk operation."""
-        BulkOperationSnapshot.query.filter_by(
+    def delete_snapshots(
+        self, bulk_op_id: str, entry_ids: Optional[list[str]] = None
+    ) -> None:
+        """Remove snapshots for a bulk operation.
+
+        If *entry_ids* is given (and non-empty), only those entries'
+        snapshots are removed; otherwise all snapshots for the operation
+        are removed.
+        """
+        query = BulkOperationSnapshot.query.filter_by(
             bulk_op_id=bulk_op_id,
-        ).delete()
+        )
+        if entry_ids is not None:
+            if not entry_ids:
+                return
+            query = query.filter(
+                BulkOperationSnapshot.entry_id.in_(entry_ids)
+            )
+        query.delete()
         db.session.commit()
 
     # ------------------------------------------------------------------

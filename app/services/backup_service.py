@@ -77,9 +77,27 @@ class BackupService:
         }
 
         if current_app.config.get("TESTING") and not current_app.config.get("E2E_TESTING"):
-            return self._create_backup_sync(
-                db_name, backup_type, description, include_media, op_id
+            # B7 safety (data-loss review): the synchronous path below writes a
+            # FAKE test-entry backup instead of serializing the real database.
+            # That is only acceptable when we are confidently in an isolated test
+            # environment. TestingConfig points BASEX_DATABASE at a 'test_' database
+            # (and tests/conftest.py forces TEST_DB_NAME to a generated 'test_' name).
+            # If TESTING leaks into a production-like deployment, the configured
+            # database will NOT start with 'test_' (production defaults to
+            # 'dictionary'), so we refuse to fabricate test data and fall through
+            # to the real backup path instead.
+            configured_db = (current_app.config.get("BASEX_DATABASE") or "").strip()
+            if configured_db.startswith("test_"):
+                return self._create_backup_sync(
+                    db_name, backup_type, description, include_media, op_id
+                )
+            logger.warning(
+                "TESTING is set but BASEX_DATABASE='%s' does not look like a test "
+                "database; refusing to write a fake test-entry backup. Falling back "
+                "to a real backup.",
+                configured_db,
             )
+            # fall through to the real (asynchronous) backup path below
 
         if current_app.config.get("E2E_TESTING"):
             # E2E tests: run the REAL backup (real BaseX serialization), but
@@ -229,9 +247,13 @@ class BackupService:
         return self.backup_manager.get_backup_by_id(backup_id)
 
     def restore_database(
-        self, db_name: str, backup_id: str, backup_file_path: str
+        self, db_name: str, backup_id: str, backup_file_path: Optional[str] = None
     ) -> bool:
-        """Restore a database from a backup."""
+        """Restore a database from a backup.
+
+        The backup file is resolved server-side from ``backup_id``;
+        ``backup_file_path`` is optional and only used for a mismatch warning.
+        """
         return self.backup_manager.restore_database(
             db_name=db_name,
             backup_id=backup_id,

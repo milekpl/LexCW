@@ -45,6 +45,7 @@ class ImportMappingService:
         description: Optional[str] = None,
         field_mappings: Optional[list[dict]] = None,
         language_mappings: Optional[list[dict]] = None,
+        pos_mappings: Optional[list[dict]] = None,
         owner_id: Optional[int] = None,
     ) -> ImportMapping:
         mapping = ImportMapping(
@@ -76,8 +77,8 @@ class ImportMappingService:
                     target_lang=lm["target_lang"],
                 ))
 
-        if "pos_mappings" in kwargs:
-            for pm in kwargs["pos_mappings"]:
+        if pos_mappings:
+            for pm in pos_mappings:
                 mapping.pos_mappings.append(ImportPOSMapping(
                     mapping_id=mapping.id,
                     source_value=pm["source_value"],

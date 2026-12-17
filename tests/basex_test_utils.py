@@ -177,6 +177,102 @@ def drop_test_db(db_name: str) -> None:
         logger.warning("Could not drop DB %s: %s", db_name, e)
 
 
+def cleanup_stale_test_dbs(max_age_hours: float = 12.0) -> int:
+    """Drop leaked ``test_*`` databases older than ``max_age_hours``.
+
+    Test runs that are SIGKILLed or crash hard never reach their session
+    teardown ``DROP DB``, leaking one database per run. On this dev server
+    that accumulated ~29k databases, which made every ``db:list()``
+    enumeration cost ~350 ms and bloated the BaseX data dir.
+
+    Safety rules (deliberately conservative — this runs automatically at
+    the start of every test session against a REUSED server):
+      * only names starting with ``test_`` are eligible;
+      * the embedded ``test_YYYYMMDD_HHMM_...`` timestamp must parse AND be
+        older than ``max_age_hours`` — unparseable/legacy names are LEFT
+        ALONE (they need a one-off manual purge, not this sweeper);
+      * names matching ``PROTECTED_DATABASES`` are never touched;
+      * a concurrently running session's DB is always younger than the
+        threshold, so it survives (12 h default >> any realistic run);
+      * at most ``max_drops`` databases are dropped per session (env
+        ``TEST_DB_SWEEP_MAX_DROPS``, default 500) so a large backlog can
+        never block session startup — the remainder is picked up by later
+        sessions or a one-off purge (scripts/clean-test-dbs.sh).
+
+    Returns the number of databases dropped.
+    """
+    from datetime import datetime, timedelta
+    from tests.test_db_safety_utils import PROTECTED_DATABASES, extract_db_timestamp
+
+    # Opt-out / tuning via env: TEST_DB_SWEEP_MAX_AGE_HOURS=0 disables the
+    # sweep entirely; any other float overrides the age threshold.
+    env_override = os.getenv('TEST_DB_SWEEP_MAX_AGE_HOURS')
+    if env_override is not None:
+        try:
+            max_age_hours = float(env_override)
+        except ValueError:
+            logger.warning("Invalid TEST_DB_SWEEP_MAX_AGE_HOURS=%r — using default", env_override)
+    if max_age_hours <= 0:
+        logger.info("Stale test DB sweep disabled (TEST_DB_SWEEP_MAX_AGE_HOURS<=0)")
+        return 0
+
+    # Drop budget: each DROP is a synchronous disk operation (~30-100 ms),
+    # so an unbounded backlog would block the session-startup fixture for
+    # minutes. Cap the per-session work; leftovers get swept later.
+    max_drops = 500
+    env_max_drops = os.getenv('TEST_DB_SWEEP_MAX_DROPS')
+    if env_max_drops is not None:
+        try:
+            max_drops = int(env_max_drops)
+        except ValueError:
+            logger.warning("Invalid TEST_DB_SWEEP_MAX_DROPS=%r — using default", env_max_drops)
+    if max_drops <= 0:
+        logger.info("Stale test DB sweep disabled (TEST_DB_SWEEP_MAX_DROPS<=0)")
+        return 0
+
+    admin = _admin_connector()
+    dropped = 0
+    try:
+        admin.connect()
+        listed = (admin.execute_query("xquery db:list()") or '').split()
+        cutoff = datetime.now() - timedelta(hours=max_age_hours)
+        for name in listed:
+            name = name.strip()
+            if not name.startswith('test_'):
+                continue
+            # Substring guard, mirroring is_safe_database_name(): never drop a
+            # test DB whose name embeds a protected database name.
+            if any(p in name.lower() for p in PROTECTED_DATABASES):
+                continue
+            try:
+                created = extract_db_timestamp(name)
+            except ValueError:
+                continue  # legacy/unparseable name — never auto-drop
+            if created >= cutoff:
+                continue  # possibly a live concurrent session
+            if dropped >= max_drops:
+                logger.info(
+                    "Stale test DB sweep: drop budget (%d) reached — remainder "
+                    "left for later sessions / one-off purge", max_drops)
+                break
+            try:
+                admin.execute_command(f"DROP DB {name}")
+                dropped += 1
+            except Exception as e:
+                logger.warning("Stale-DB sweep: could not drop %s: %s", name, e)
+    except Exception as e:
+        logger.warning("Stale test DB sweep failed (non-fatal): %s", e)
+        return dropped
+    finally:
+        try:
+            admin.disconnect()
+        except Exception:
+            pass
+    if dropped:
+        logger.info("Stale test DB sweep: dropped %d database(s) older than %.1f h", dropped, max_age_hours)
+    return dropped
+
+
 # ============================================================================
 # In-memory (ramdisk) BaseX server + fast XQuery-based DB reset
 #
@@ -300,6 +396,13 @@ def basex_server_context(port: Optional[int] = None, timeout: float = 30.0):
 
     if _basex_reachable(port):
         logger.info("BaseX already running on port %d — reusing it", port)
+        # Self-heal leaked databases from previously killed test sessions
+        # (SIGKILL never runs the teardown DROP DB). Only the reused-server
+        # path sweeps: a freshly started ramdisk server has no stale DBs.
+        try:
+            cleanup_stale_test_dbs()
+        except Exception as e:  # never let the sweep break the suite
+            logger.warning("Stale test DB sweep error (ignored): %s", e)
         yield False
         return
 
@@ -368,9 +471,13 @@ def reset_basex_database(db_name: str, resources: List[Tuple[str, str]]) -> None
     try:
         admin.connect()
         # A destructive test may have dropped the DB entirely — recreate it.
+        # NOTE: use the O(1) ``db:exists`` built-in, NOT a full ``db:list()``
+        # enumeration: on servers with many (e.g. leaked) databases the full
+        # list costs hundreds of ms on EVERY reset (measured ~350ms with 29k
+        # DBs vs ~1ms for db:exists).
         try:
-            listed = admin.execute_query("xquery db:list()")
-            if db_name not in (listed or '').split():
+            exists = (admin.execute_query(f"xquery db:exists('{db_name}')") or '').strip()
+            if exists.lower() != 'true':
                 admin.execute_command(f"CREATE DB {db_name}")
         except Exception:
             pass

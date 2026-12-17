@@ -86,7 +86,6 @@ def test_create_entry_with_multiple_senses(page: Page, app_url: str) -> None:
     add_sense_btn = page.locator("#add-sense-btn").first
     if add_sense_btn.count() > 0:
         add_sense_btn.click()
-        page.wait_for_timeout(500)
 
     # Wait for second definition field to appear
     definition_textareas = page.locator('textarea.definition-text:visible')
@@ -100,7 +99,6 @@ def test_create_entry_with_multiple_senses(page: Page, app_url: str) -> None:
 
     # Add third sense
     add_sense_btn.click()
-    page.wait_for_timeout(500)
 
     definition_textareas = page.locator('textarea.definition-text:visible')
     for _ in range(50):
@@ -168,7 +166,6 @@ def test_each_sense_has_all_fields(page: Page, app_url: str) -> None:
     add_sense_btn = page.locator("#add-sense-btn").first
     if add_sense_btn.count() > 0:
         add_sense_btn.click()
-        page.wait_for_timeout(500)
 
     definition_textareas = page.locator('textarea.definition-text:visible')
     for _ in range(50):
@@ -247,7 +244,6 @@ def test_edit_individual_senses(page: Page, app_url: str) -> None:
     add_sense_btn = page.locator("#add-sense-btn").first
     if add_sense_btn.count() > 0:
         add_sense_btn.click()
-        page.wait_for_timeout(500)
 
     definition_textareas = page.locator('textarea.definition-text:visible')
     for _ in range(50):
@@ -357,7 +353,6 @@ def test_delete_middle_sense(page: Page, app_url: str) -> None:
     add_sense_btn = page.locator("#add-sense-btn").first
     for i in range(2):
         add_sense_btn.click()
-        page.wait_for_timeout(500)
 
     definition_textareas = page.locator('textarea.definition-text:visible')
     for _ in range(50):
@@ -449,7 +444,6 @@ def test_reorder_senses(page: Page, app_url: str) -> None:
     add_sense_btn = page.locator("#add-sense-btn").first
     for i in range(2):
         add_sense_btn.click()
-        page.wait_for_timeout(500)
 
     definition_textareas = page.locator('textarea.definition-text:visible')
     for _ in range(50):
@@ -598,7 +592,6 @@ def test_multisense_roundtrip(page: Page, app_url: str) -> None:
 
     add_sense_btn = page.locator("#add-sense-btn").first
     add_sense_btn.click()
-    page.wait_for_timeout(500)
 
     definition_textareas = page.locator('textarea.definition-text:visible')
     for _ in range(50):

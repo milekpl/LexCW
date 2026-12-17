@@ -308,7 +308,7 @@ class TestBulkOperationsIntegration:
         data = json.loads(response.data)
 
         # Verify complete response structure
-        assert set(data.keys()) == {'operation_id', 'summary', 'results'}
+        assert set(data.keys()) == {'operation_id', 'summary', 'results', 'snapshot_recorded'}
 
         # Verify summary keys
         assert set(data['summary'].keys()) == {'requested', 'success', 'failed'}
@@ -338,7 +338,7 @@ class TestBulkOperationsIntegration:
         data = json.loads(response.data)
 
         # Verify complete response structure
-        assert set(data.keys()) == {'operation_id', 'summary', 'results'}
+        assert set(data.keys()) == {'operation_id', 'summary', 'results', 'snapshot_recorded'}
 
         # Verify summary keys
         assert set(data['summary'].keys()) == {'requested', 'success', 'failed'}
@@ -497,7 +497,7 @@ class TestBulkOperationsServiceIntegration:
     @pytest.mark.integration
     def test_convert_traits_service_integration(self, client):
         """Test BulkOperationsService.convert_traits with real dictionary service."""
-        from app.services.bulk_operations_service import BulkOperationsService
+        from app.services.bulk_service import BulkOperationsService
         from flask import current_app
 
         # Get service from Flask injector (same instance used by API)
@@ -522,7 +522,7 @@ class TestBulkOperationsServiceIntegration:
     @pytest.mark.integration
     def test_update_pos_bulk_service_integration(self, client):
         """Test BulkOperationsService.update_pos_bulk with real dictionary service."""
-        from app.services.bulk_operations_service import BulkOperationsService
+        from app.services.bulk_service import BulkOperationsService
         from flask import current_app
 
         service = current_app.injector.get(BulkOperationsService)
@@ -545,7 +545,7 @@ class TestBulkOperationsServiceIntegration:
     @pytest.mark.integration
     def test_convert_traits_service_partial_failure(self, client):
         """Test BulkOperationsService handles partial failures correctly."""
-        from app.services.bulk_operations_service import BulkOperationsService
+        from app.services.bulk_service import BulkOperationsService
         from flask import current_app
 
         service = current_app.injector.get(BulkOperationsService)
@@ -573,7 +573,7 @@ class TestBulkOperationsServiceIntegration:
     @pytest.mark.integration
     def test_update_pos_bulk_service_partial_failure(self, client):
         """Test BulkOperationsService handles partial failures in POS update."""
-        from app.services.bulk_operations_service import BulkOperationsService
+        from app.services.bulk_service import BulkOperationsService
         from flask import current_app
 
         service = current_app.injector.get(BulkOperationsService)

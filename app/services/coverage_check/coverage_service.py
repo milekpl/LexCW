@@ -10,10 +10,10 @@ from __future__ import annotations
 import os
 import logging
 import xml.etree.ElementTree as ET
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Set
 
 from app.services.coverage_check.models import (
-    LexicalSenseFormat, Metadata, Entry, Sense,
+    LexicalSenseFormat, Metadata, Entry, Sense, Example,
 )
 from app.services.coverage_check.gap_analyzer import GapAnalyzer
 from app.services.coverage_check.systematicity_checker import SystematicityChecker

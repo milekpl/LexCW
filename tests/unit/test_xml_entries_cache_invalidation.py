@@ -11,7 +11,9 @@ class DummyService:
         self.updated: list[tuple[str, str]] = []
         self.created: list[tuple[str, str]] = []
 
-    def update_entry(self, entry_id: str, xml_string: str):
+    def update_entry(self, entry_id: str, xml_string: str, base_modified=None):
+        # base_modified: optimistic-locking parameter now passed by the route
+        # (conditional save). Ignored by the dummy.
         self.updated.append((entry_id, xml_string))
         return {'id': entry_id, 'status': 'updated'}
 

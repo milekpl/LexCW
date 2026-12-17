@@ -6,7 +6,8 @@ translations via Open Multilingual WordNet (OMW).
 """
 from __future__ import annotations
 
-from typing import List, Optional, Dict, Set
+from functools import lru_cache
+from typing import List, Optional, Dict
 
 from app.services.coverage_check.models import (
     LexicalSenseFormat, Metadata, Entry, Sense, Example,
@@ -41,6 +42,74 @@ def _to_omw_code(lang: str) -> str:
     return _ISO639_1_TO_3.get(lang, lang)
 
 
+@lru_cache(maxsize=2)
+def _build_wordnet_clsf(language: str, target_language: Optional[str]):
+    """Build the full WordNet → CLSF corpus (process-wide cached).
+
+    Iterating ~117k synsets and materialising ~207k senses takes several
+    seconds per call; the coverage checks invoke ``to_clsf()`` repeatedly
+    for the same language pair.  The cached result is SHARED between
+    callers and must be treated as read-only (current consumers only
+    read it and convert to dicts).
+    """
+    from nltk.corpus import wordnet as wn
+
+    # Group synsets by (lemma, POS) to build multi-sense entries
+    entries_by_key: Dict[str, Entry] = {}
+
+    for synset in wn.all_synsets():
+        pos = _WN_POS_MAP.get(synset.pos(), synset.pos())
+        for lemma in synset.lemmas():
+            name = lemma.name().replace("_", " ")
+            key = f"{name}|{pos}"
+
+            if key not in entries_by_key:
+                entries_by_key[key] = Entry(
+                    headword=name,
+                    part_of_speech=pos,
+                    language=language,
+                    source="wordnet",
+                    senses=[],
+                )
+
+            # Get translations for target language
+            translations = []
+            if target_language and target_language != language:
+                try:
+                    omw_code = _to_omw_code(target_language)
+                    trans_lemmas = synset.lemmas(omw_code)
+                    translations = [t.name().replace("_", " ") for t in trans_lemmas]
+                except Exception:
+                    pass
+
+            sense = Sense(
+                id=f"wn:{synset.offset()}{synset.pos()}",
+                definition=synset.definition(),
+                translations=translations,
+                examples=[Example(languages={"en": ex}) for ex in synset.examples()],
+                synset_id=f"wn:{synset.offset()}{synset.pos()}",
+                semantic_domain=synset.lexname(),
+            )
+            entries_by_key[key].senses.append(sense)
+
+    entries = list(entries_by_key.values())
+
+    return LexicalSenseFormat(
+        metadata=Metadata(
+            name="WordNet",
+            version="3.1",
+            language=language,
+            description=f"Princeton WordNet via NLTK ({len(entries)} entries)",
+        ),
+        entries=entries,
+    )
+
+
+def clear_wordnet_clsf_cache() -> None:
+    """Drop the cached WordNet corpora (test/maintenance hook)."""
+    _build_wordnet_clsf.cache_clear()
+
+
 class WordNetProvider(ResourceProvider):
     """Convert NLTK WordNet to CLSF.
 
@@ -61,57 +130,14 @@ class WordNetProvider(ResourceProvider):
         return self._wn
 
     def to_clsf(self, source_path: str = None, **kwargs) -> LexicalSenseFormat:
-        wn = self._get_wn()
+        """Convert WordNet to CLSF.
 
-        # Group synsets by (lemma, POS) to build multi-sense entries
-        entries_by_key: Dict[str, Entry] = {}
-
-        for synset in wn.all_synsets():
-            pos = _WN_POS_MAP.get(synset.pos(), synset.pos())
-            for lemma in synset.lemmas():
-                name = lemma.name().replace("_", " ")
-                key = f"{name}|{pos}"
-
-                if key not in entries_by_key:
-                    entries_by_key[key] = Entry(
-                        headword=name,
-                        part_of_speech=pos,
-                        language=self.language,
-                        source="wordnet",
-                        senses=[],
-                    )
-
-                # Get translations for target language
-                translations = []
-                if self.target_language and self.target_language != self.language:
-                    try:
-                        omw_code = _to_omw_code(self.target_language)
-                        trans_lemmas = synset.lemmas(omw_code)
-                        translations = [t.name().replace("_", " ") for t in trans_lemmas]
-                    except Exception:
-                        pass
-
-                sense = Sense(
-                    id=f"wn:{synset.offset()}{synset.pos()}",
-                    definition=synset.definition(),
-                    translations=translations,
-                    examples=[Example(languages={"en": ex}) for ex in synset.examples()],
-                    synset_id=f"wn:{synset.offset()}{synset.pos()}",
-                    semantic_domain=synset.lexname(),
-                )
-                entries_by_key[key].senses.append(sense)
-
-        entries = list(entries_by_key.values())
-
-        return LexicalSenseFormat(
-            metadata=Metadata(
-                name="WordNet",
-                version="3.1",
-                language=self.language,
-                description=f"Princeton WordNet via NLTK ({len(entries)} entries)",
-            ),
-            entries=entries,
-        )
+        The corpus build is cached process-wide per (language,
+        target_language) — see :func:`_build_wordnet_clsf`.  The returned
+        object is shared between callers and must be treated as
+        read-only.
+        """
+        return _build_wordnet_clsf(self.language, self.target_language)
 
     def get_word_entry(self, word: str) -> Optional[Entry]:
         """Get a single word's entry with all synsets."""

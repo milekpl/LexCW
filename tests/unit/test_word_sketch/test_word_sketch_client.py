@@ -1344,21 +1344,6 @@ class TestCacheKeyConsistency:
 class TestBlueprintRegistration:
     """Tests for blueprint URL prefix configuration."""
 
-    def test_browser_blueprint_name(self):
-        """Test browser blueprint has correct name."""
-        from app.routes.word_sketch_routes import word_sketch_browser_bp
-
-        assert word_sketch_browser_bp.name == 'word_sketch_browser'
-
-    def test_browser_blueprint_has_route(self):
-        """Test browser blueprint has the /browser route."""
-        # Check the routes file contains the browser route
-        with open('/home/milek/flask-app/app/routes/word_sketch_routes.py', 'r') as f:
-            source = f.read()
-
-        # Should have /browser route defined
-        assert "@word_sketch_browser_bp.route('/browser')" in source
-
     def test_api_blueprint_url_prefix_is_defined(self):
         """Test API blueprint url_prefix is defined in source code."""
         # Read the source file to verify the URL prefix
@@ -1368,25 +1353,16 @@ class TestBlueprintRegistration:
         # The url_prefix should be defined in the blueprint
         assert "url_prefix='/api/word-sketch'" in source
 
-    def test_browser_blueprint_url_prefix_is_defined(self):
-        """Test browser blueprint url_prefix is defined in source code."""
-        with open('/home/milek/flask-app/app/routes/word_sketch_routes.py', 'r') as f:
-            source = f.read()
-
-        # The blueprint is registered without url_prefix (uses default)
-        # Check that blueprint is defined
-        assert "word_sketch_browser_bp" in source
-
     def test_blueprint_names_are_documented(self):
         """Test blueprint names are defined in source code."""
         with open('/home/milek/flask-app/app/api/word_sketch_api.py', 'r') as f:
             api_source = f.read()
-        with open('/home/milek/flask-app/app/routes/word_sketch_routes.py', 'r') as f:
-            browser_source = f.read()
 
-        # Both blueprints should have names
+        # The API blueprint should have a name
         assert "word_sketch" in api_source
-        assert "word_sketch_browser" in browser_source
+        # NB: the `/browser` page route lives on main_bp (app/views.py
+        # word_sketch_browser); the former dead duplicate blueprint module
+        # app/routes/word_sketch_routes.py was deleted as shadow code.
 
 
 # =============================================================================

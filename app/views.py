@@ -1082,6 +1082,24 @@ def import_lift():
     Supports uploading both LIFT file and optional ranges file.
     """
     if request.method == "POST":
+        # Replacing the entire database is destructive: admin-only
+        # (data-loss review fix A2). Checked before processing any upload.
+        if request.form.get('overwrite_existing') == 'on':
+            from app.models.project_settings import db as _db, User
+            _user = None
+            _user_id = session.get('user_id')
+            if _user_id:
+                try:
+                    _user = User.query.get(_user_id)
+                except Exception:
+                    _user = None
+            if _user is None or not getattr(_user, 'is_admin', False):
+                flash(
+                    "Replacing the database requires an administrator account.",
+                    "danger",
+                )
+                return redirect(request.url)
+
         # Check if a LIFT file was uploaded
         if "lift_file" not in request.files:
             flash("No LIFT file selected", "danger")
@@ -1136,6 +1154,23 @@ def import_lift():
             # Determine import mode based on checkbox
             overwrite_existing = request.form.get('overwrite_existing') == 'on'
             mode = 'replace' if overwrite_existing else 'merge'
+
+            if mode == 'replace':
+                # Safety backup BEFORE replacing content (data-loss review
+                # fix A3). A failed backup aborts the import.
+                from app.routes.settings_routes_clean import (
+                    _current_basex_db_name,
+                    _pre_destructive_backup,
+                )
+                backup_result = _pre_destructive_backup(
+                    _current_basex_db_name(),
+                    'pre-import-lift-replace safety backup',
+                )
+                if backup_result['error']:
+                    raise RuntimeError(
+                        'Pre-import backup failed; database was NOT replaced: '
+                        + str(backup_result['error'])
+                    )
 
             # Import the LIFT file with optional ranges file
             entry_count = dict_service.import_lift(lift_filepath, mode=mode, ranges_path=ranges_temp_path)

@@ -60,30 +60,45 @@ class TestJavaScriptIntegration:
         assert result['success'] or result['return_code'] in [0, 1], f"ESLint failed: {result.get('stderr', 'No error message')}"
     
     def test_javascript_syntax_validation(self):
-        """Validate JavaScript syntax of all app JS files using node --check.
+        """Validate JavaScript syntax of all app JS files (parse-only).
 
-        Uses ``node --check`` for syntax-only parsing (no execution), which
-        avoids false-positives on browser-only files that reference DOM
-        elements at the top level (e.g. ``coverage.js``).
+        Compiles every file with ``vm.Script`` inside a SINGLE node process
+        -- same parse-only semantics as ``node --check`` (no execution, so
+        browser-only files referencing DOM elements at the top level are
+        fine), but one spawn instead of ~75.
         """
+        import json
         import pathlib
 
         js_dir = pathlib.Path('app/static/js/')
         skip_patterns = {'.min.js', '.test.js', '__tests__'}
 
-        errors = []
-        for js_path in sorted(js_dir.rglob('*.js')):
-            if any(p in str(js_path) for p in skip_patterns):
-                continue
-            try:
-                result = subprocess.run(
-                    ['node', '--check', str(js_path)],
-                    capture_output=True, text=True, timeout=10,
-                )
-                if result.returncode != 0:
-                    errors.append(f"{js_path}: {result.stderr.strip()}")
-            except subprocess.TimeoutExpired:
-                errors.append(f"{js_path}: timed out")
+        js_files = [
+            str(p) for p in sorted(js_dir.rglob('*.js'))
+            if not any(pat in str(p) for pat in skip_patterns)
+        ]
+        if not js_files:
+            pytest.skip('No app JS files found')
+
+        node_script = (
+            "const fs=require('fs'),vm=require('vm');"
+            "const files=JSON.parse(process.argv[1]);const errs=[];"
+            "for(const f of files){"
+            "try{new vm.Script(fs.readFileSync(f,'utf8'),{filename:f})}"
+            "catch(e){errs.push(f+': '+e.message)}}"
+            "process.stdout.write(JSON.stringify(errs));"
+        )
+        result = subprocess.run(
+            ['node', '-e', node_script, json.dumps(js_files)],
+            capture_output=True, text=True, timeout=60,
+        )
+        stdout = (result.stdout or '').strip()
+        if not stdout.startswith('['):
+            pytest.fail(
+                f"node syntax-check harness failed "
+                f"(rc={result.returncode}): {(result.stderr or '').strip()[:500]}"
+            )
+        errors = json.loads(stdout)
 
         if errors:
             pytest.fail(

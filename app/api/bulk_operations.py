@@ -11,8 +11,25 @@ Provides endpoints for:
 - /bulk/rollback - Rollback a bulk operation
 """
 import logging
+from datetime import datetime, timezone
 from flask import Blueprint, request, jsonify, current_app
 from typing import Any
+
+# B4 (data-loss review): allowlist of recognized per-entry change keys for
+# /bulk/batch-update. Keys outside this set are surfaced as errors/warnings
+# instead of being silently ignored — a typo like "definiton" previously
+# produced a success response with no actual change applied.
+ALLOWED_CHANGE_KEYS = frozenset({
+    'lexical_unit',
+    'citation_form',
+    'pos', 'part_of_speech',
+    'pronunciation',
+    'definition', 'definition_en', 'definition_pl',
+    'gloss', 'gloss_en', 'gloss_pl',
+    'notes', 'note',
+    'etymology',
+    'homograph_number', 'order',
+})
 
 # Lazy imports to avoid circular dependency issues
 def get_bulk_operations_service():
@@ -121,11 +138,13 @@ def convert_traits() -> Any:
         }
 
         # Generate operation ID
-        from datetime import datetime
-        operation_id = bulk_op_id or f'op-{datetime.utcnow().strftime("%Y%m%d")}-{result["total"]}'
+        operation_id = bulk_op_id or f'op-{datetime.now(timezone.utc).strftime("%Y%m%d")}-{result["total"]}'
 
         return jsonify({
             'operation_id': operation_id,
+            # True only when real pre-op snapshots were recorded and the
+            # operation is rollback-able via /api/bulk/rollback (fix A5).
+            'snapshot_recorded': bulk_op_id is not None,
             'summary': summary,
             'results': result['results']
         })
@@ -188,11 +207,13 @@ def update_pos_bulk() -> Any:
         }
 
         # Generate operation ID
-        from datetime import datetime
-        operation_id = bulk_op_id or f'op-{datetime.utcnow().strftime("%Y%m%d")}-{result["total"]}'
+        operation_id = bulk_op_id or f'op-{datetime.now(timezone.utc).strftime("%Y%m%d")}-{result["total"]}'
 
         return jsonify({
             'operation_id': operation_id,
+            # True only when real pre-op snapshots were recorded and the
+            # operation is rollback-able via /api/bulk/rollback (fix A5).
+            'snapshot_recorded': bulk_op_id is not None,
             'summary': summary,
             'results': result['results']
         })
@@ -322,11 +343,13 @@ def bulk_execute() -> Any:
             'failed': sum(1 for r in results if r['status'] == 'error')
         }
 
-        from datetime import datetime
-        operation_id = bulk_op_id or f'op-{datetime.utcnow().strftime("%Y%m%d")}-{len(entry_ids)}'
+        operation_id = bulk_op_id or f'op-{datetime.now(timezone.utc).strftime("%Y%m%d")}-{len(entry_ids)}'
 
         return jsonify({
             'operation_id': operation_id,
+            # True only when real pre-op snapshots were recorded and the
+            # operation is rollback-able via /api/bulk/rollback (fix A5).
+            'snapshot_recorded': bulk_op_id is not None,
             'summary': summary,
             'results': results,
             'preview': preview
@@ -427,11 +450,13 @@ def bulk_pipeline() -> Any:
             for sr in steps_results
         )
 
-        from datetime import datetime
-        operation_id = bulk_op_id or f'op-{datetime.utcnow().strftime("%Y%m%d")}-{len(entry_ids)}'
+        operation_id = bulk_op_id or f'op-{datetime.now(timezone.utc).strftime("%Y%m%d")}-{len(entry_ids)}'
 
         return jsonify({
             'operation_id': operation_id,
+            # True only when real pre-op snapshots were recorded and the
+            # operation is rollback-able via /api/bulk/rollback (fix A5).
+            'snapshot_recorded': bulk_op_id is not None,
             'summary': {
                 'entries': len(entry_ids),
                 'steps': len(steps),
@@ -566,6 +591,20 @@ def batch_update_entries() -> Any:
                 failed_count += 1
                 continue
 
+            # B4 (data-loss review): validate change keys against an allowlist so
+            # typos (e.g. "definiton") are surfaced instead of being silently
+            # ignored while the response still claims success.
+            unknown_keys = sorted(set(changes.keys()) - ALLOWED_CHANGE_KEYS)
+            recognized_keys = set(changes.keys()) & ALLOWED_CHANGE_KEYS
+            if not recognized_keys:
+                results.append({
+                    'id': entry_id,
+                    'status': 'error',
+                    'error': f'No recognized change fields (unrecognized: {unknown_keys})',
+                })
+                failed_count += 1
+                continue
+
             try:
                 entry = dict_service.get_entry(entry_id)
                 if not entry:
@@ -660,7 +699,12 @@ def batch_update_entries() -> Any:
                         entry.order = parsed_val
 
                 dict_service.update_entry(entry)
-                results.append({'id': entry_id, 'status': 'success'})
+                item_result = {'id': entry_id, 'status': 'success'}
+                if unknown_keys:
+                    item_result['warnings'] = [
+                        f'Unrecognized change fields ignored: {unknown_keys}'
+                    ]
+                results.append(item_result)
                 success_count += 1
 
             except Exception as e:
@@ -668,18 +712,26 @@ def batch_update_entries() -> Any:
                 results.append({'id': entry_id, 'status': 'error', 'error': str(e)})
                 failed_count += 1
 
-        from datetime import datetime
-        operation_id = bulk_op_id or f'op-{datetime.utcnow().strftime("%Y%m%d")}-batch-{len(updates)}'
+        operation_id = bulk_op_id or f'op-{datetime.now(timezone.utc).strftime("%Y%m%d")}-batch-{len(updates)}'
+
+        # B4 (data-loss review): report partial failure with 207 Multi-Status so
+        # clients can distinguish "all applied" from "some failed" at the HTTP
+        # level. 207 is a 2xx status, so existing clients that treat 2xx as
+        # success (and read the body) keep working.
+        status_code = 207 if failed_count > 0 else 200
 
         return jsonify({
             'operation_id': operation_id,
+            # True only when real pre-op snapshots were recorded and the
+            # operation is rollback-able via /api/bulk/rollback (fix A5).
+            'snapshot_recorded': bulk_op_id is not None,
             'summary': {
                 'requested': len(updates),
                 'success': success_count,
                 'failed': failed_count
             },
             'results': results
-        }), 200
+        }), status_code
 
     except Exception as e:
         logger.error("Error in batch_update_entries: %s", str(e))
@@ -716,6 +768,16 @@ def bulk_rollback() -> Any:
     try:
         rollback_service = get_rollback_service()
         result = rollback_service.rollback(operation_id)
+
+        # A rollback of an unknown/already-cleaned operation id must not
+        # return a success-shaped response (fix A5): report 404 instead.
+        if result.get('total', 0) == 0:
+            return jsonify({
+                'error': (
+                    f'No snapshots found for operation {operation_id}; nothing '
+                    'was rolled back (unknown or already-cleaned operation id)'
+                )
+            }), 404
 
         message = f"Rolled back operation {operation_id}"
         if result['skipped'] > 0:

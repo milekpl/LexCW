@@ -75,6 +75,14 @@ def create_app(config_name=None):
     # Load instance config if it exists
     app.config.from_pyfile("config.py", silent=True)
 
+    # Resolve a safe SECRET_KEY (data-loss review A12). Must run after all
+    # config sources are loaded so the SECRET_KEY env var and instance/config.py
+    # take precedence. In production this raises if SECRET_KEY is unset; in
+    # dev/testing it generates and persists a random key instead of falling back
+    # to the old hardcoded 'hard-to-guess-string'.
+    from config import resolve_secret_key
+    app.config['SECRET_KEY'] = resolve_secret_key(app)
+
     # === Ensure TEST_DB_NAME / BASEX_DATABASE are synchronized ===
     # This helps when tests or modules instantiate the app before test fixtures
     # set environment variables. Prefer explicit env var if present, otherwise
@@ -294,10 +302,10 @@ def create_app(config_name=None):
     app.register_blueprint(validation_rules_bp)
 
 
-    # Register entries API
-    from app.api.entries import entries_bp
-
-    app.register_blueprint(entries_bp, url_prefix="/api/entries")
+    # NOTE: entries_bp is registered exactly once — nested under api_bp in
+    # app/api/__init__.py (endpoints `api.entries.*`). It used to be registered
+    # a second time here directly (endpoints `entries.*`), which shadowed every
+    # rule with an identical dead copy. Do not re-add a direct registration.
 
     # Register XML entries API
     from app.api.xml_entries import xml_entries_bp
@@ -384,7 +392,6 @@ def create_app(config_name=None):
     app.register_blueprint(embedding_bp)
 
     # Register revision history API
-    from app.api.dashboard import dashboard_bp
     # discovery_bp is registered inside api_bp (serving /api/discovery/*, which is
     # what the frontend calls). Registering it here as well published a second,
     # unused copy of every rule at /discovery/*.
@@ -392,9 +399,9 @@ def create_app(config_name=None):
     app.register_blueprint(revisions_bp)
     app.register_blueprint(stats_bp)
 
-    # Register word sketch browser page
-    from app.routes.word_sketch_routes import word_sketch_browser_bp
-    app.register_blueprint(word_sketch_browser_bp)
+    # NOTE: `/browser` is served by main_bp (app/views.py word_sketch_browser).
+    # The duplicate word_sketch_browser_bp registration (app/routes/word_sketch_routes.py)
+    # was removed as dead shadow code.
 
     # Register coverage checker
     from app.api.coverage import coverage_bp
@@ -563,7 +570,7 @@ def create_app(config_name=None):
     def log_basex_status():
         try:
             from app.database.basex_connector import BaseXConnector
-            from flask import has_request_context, g, request
+            from flask import g, request
 
             if not (app.config.get("TESTING") or app.config.get("E2E_TESTING")):
                 return
@@ -616,15 +623,9 @@ def create_app(config_name=None):
                 app.logger.exception("Failed to log redirect")
             return response
 
-    # Create simple index route
-    @app.route("/")
-    def index():
-        """Index route."""
-        return {
-            "app": "Lexicographic Curation Workbench",
-            "status": "running",
-            "api_version": "1.0",
-        }
+    # NOTE: `/` is served by main_bp (main.index, dashboard HTML). A second
+    # inline JSON-status `index` route used to live here but was dead code —
+    # the blueprint registration always won. Use /health for status checks.
 
     # Health check endpoint
     @app.route("/health")

@@ -38,10 +38,9 @@ def test_validation_respects_project_settings(page: Page, app_url: str, ensure_s
     # Try to save - should validate
     page.click('button[type="submit"]')
     
-    # Wait for navigation and check we didn't get validation error
-    page.wait_for_timeout(3000)
-    # If successful, we should be redirected away from /add
-    assert not page.url.endswith('/add'), "Form submission should redirect away from add page"
+    # Redirect away from /add signals successful submission; wait_for_url
+    # returns as soon as it happens and fails with a clear timeout otherwise.
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)
 
 
 @pytest.mark.integration
@@ -63,10 +62,7 @@ def test_empty_source_language_definition_allowed(page: Page, app_url: str, ensu
     # Save - should succeed
     page.click('button[type="submit"]')
     
-    # Wait for navigation and verify no error about source definition
-    page.wait_for_timeout(3000)
-    # If successful, we should be redirected away from /add
-    assert not page.url.endswith('/add'), "Form submission should redirect away from add page"
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)
 
 
 @pytest.mark.integration

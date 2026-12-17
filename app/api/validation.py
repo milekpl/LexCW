@@ -435,31 +435,9 @@ def get_validation_schema():
         return jsonify({'error': str(e)}), 500
 
 
-@validation_bp.route('/api/validation/rules', methods=['GET'])
-@swag_from({
-    'tags': ['Validation'],
-    'summary': 'Get the validation rules for entries',
-    'responses': {'200': {'description': 'Entry validation rules.'}}
-})
-def get_validation_rules():
-    """Get the validation rules for entries."""
-    try:
-        rules = {
-            "required_fields": ["id", "lexical_unit"],
-            "field_types": {
-                "id": "string",
-                "lexical_unit": "object",
-                "senses": "array"
-            },
-            "constraints": {
-                "id": "Must be unique and non-empty",
-                "lexical_unit": "Must contain at least one language entry",
-                "senses": "Each sense must have a definition or glosses"
-            }
-        }
-        return jsonify(rules), 200
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
+# NOTE: GET /api/validation/rules is served by validation_service_bp
+# (app/api/validation_service.py) — the real ValidationEngine-driven rules.
+# A hardcoded stub route used to live here and shadowed it; removed 2026-12-17.
 
 @validation_bp.route('/validation/check', methods=['POST'])
 @swag_from({'tags': ['Validation'], 'summary': 'Check a single dictionary entry for validation issues'})

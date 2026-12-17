@@ -19,6 +19,8 @@ import pytest
 from typing import Any, Dict
 from playwright.sync_api import Page, expect
 
+from tests.e2e.wait_helpers import wait_for
+
 
 def get_entry(base_url: str, entry_id: str) -> Dict[str, Any]:
     """Load entry via API for server-side verification."""
@@ -82,7 +84,8 @@ def test_add_single_example(page: Page, app_url: str) -> None:
     add_example_btn = page.locator('button.add-example-btn').first
     if add_example_btn.count() > 0:
         add_example_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('.example-item').count() > 0,
+                 message='example row after add-example-btn click')
 
     # Fill example text - look for textarea in example item (field name is .sentence, not .form)
     example_item = page.locator('.example-item').first
@@ -155,7 +158,8 @@ def test_add_example_with_translation(page: Page, app_url: str) -> None:
     add_example_btn = page.locator('button.add-example-btn').first
     if add_example_btn.count() > 0:
         add_example_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('.example-item').count() > 0,
+                 message='example row after add-example-btn click')
 
     # Fill example text
     example_item = page.locator('.example-item').first
@@ -234,7 +238,8 @@ def test_add_multiple_examples(page: Page, app_url: str) -> None:
     add_example_btn = page.locator('button.add-example-btn').first
     if add_example_btn.count() > 0:
         add_example_btn.click()
-        page.wait_for_timeout(300)
+        wait_for(page, lambda: page.locator('.example-item').count() > 0,
+                 message='first example row')
 
     example_items = page.locator('.example-item')
     if example_items.count() > 0:
@@ -242,7 +247,8 @@ def test_add_multiple_examples(page: Page, app_url: str) -> None:
 
     # Add second example
     add_example_btn.click()
-    page.wait_for_timeout(300)
+    wait_for(page, lambda: page.locator('.example-item').count() > 1,
+             message='second example row')
 
     example_items = page.locator('.example-item')
     if example_items.count() > 1:
@@ -250,7 +256,8 @@ def test_add_multiple_examples(page: Page, app_url: str) -> None:
 
     # Add third example
     add_example_btn.click()
-    page.wait_for_timeout(300)
+    wait_for(page, lambda: page.locator('.example-item').count() > 2,
+             message='third example row')
 
     example_items = page.locator('.example-item')
     if example_items.count() > 2:
@@ -308,7 +315,8 @@ def test_example_persists_via_api(page: Page, app_url: str) -> None:
     add_example_btn = page.locator('button.add-example-btn').first
     if add_example_btn.count() > 0:
         add_example_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('.example-item').count() > 0,
+                 message='example row after add-example-btn click')
 
     example_item = page.locator('.example-item').first
     if example_item.count() > 0:
@@ -362,7 +370,8 @@ def test_example_displays_in_view(page: Page, app_url: str) -> None:
     add_example_btn = page.locator('button.add-example-btn').first
     if add_example_btn.count() > 0:
         add_example_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('.example-item').count() > 0,
+                 message='example row after add-example-btn click')
 
     example_item = page.locator('.example-item').first
     if example_item.count() > 0:
@@ -473,7 +482,8 @@ def test_delete_example(page: Page, app_url: str) -> None:
     add_example_btn = page.locator('button.add-example-btn').first
     if add_example_btn.count() > 0:
         add_example_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('.example-item').count() > 0,
+                 message='example row after add-example-btn click')
 
     example_item = page.locator('.example-item').first
     if example_item.count() > 0:
@@ -521,8 +531,10 @@ def test_delete_example(page: Page, app_url: str) -> None:
         if remove_btn.count() > 0:
             # Handle dialog if it appears
             page.on("dialog", lambda dialog: dialog.accept())
+            prev_count = page.locator('.example-item').count()
             remove_btn.first.click()
-            page.wait_for_timeout(500)
+            wait_for(page, lambda: page.locator('.example-item').count() < prev_count,
+                     message='example row removed')
         else:
             # Clear the text field instead
             example_textarea = example_item.locator('textarea.example-sentence-text')

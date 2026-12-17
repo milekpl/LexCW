@@ -146,7 +146,11 @@ def test_sessions_expire(app):
     assert app.config["PERMANENT_SESSION_LIFETIME"] == timedelta(days=14)
 
 
-def test_production_requires_https_for_the_session_cookie():
+def test_production_requires_https_for_the_session_cookie(monkeypatch):
+    # create_app("production") refuses to boot without a secret key (F1
+    # hardening); give it a throwaway one so the config assertions below
+    # can run.
+    monkeypatch.setenv("SECRET_KEY", "test-only-secret-key-0123456789abcdef")
     production = create_app("production")
 
     assert production.config["SESSION_COOKIE_SECURE"] is True, (
@@ -154,8 +158,9 @@ def test_production_requires_https_for_the_session_cookie():
     )
 
 
-def test_production_does_not_disable_csrf():
+def test_production_does_not_disable_csrf(monkeypatch):
     """TestingConfig turns CSRF off, and config classes get copied."""
+    monkeypatch.setenv("SECRET_KEY", "test-only-secret-key-0123456789abcdef")
     production = create_app("production")
 
     assert production.config["WTF_CSRF_ENABLED"] is True

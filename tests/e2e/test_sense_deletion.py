@@ -8,6 +8,7 @@ import re
 import pytest
 import os
 import tempfile
+from tests.e2e.wait_helpers import wait_for
 from playwright.sync_api import expect
 
 def _get_base_url(flask_test_server):
@@ -521,8 +522,13 @@ def test_multiple_deletions(page, flask_test_server):
     page.goto(edit_url, timeout=30000)
     page.wait_for_load_state("load")
 
-    # Check senses
-    page.wait_for_timeout(1000)
+    # Check senses - poll for render instead of a fixed 1s stabilization wait
+    try:
+        wait_for(page, lambda: page.locator(
+            '.sense-item:not(#default-sense-template):not(.default-sense-template)').count() >= 2,
+            timeout_ms=3000, message='at least 2 rendered senses')
+    except AssertionError:
+        pass  # fall through to the explicit count check below for its failure message
 
     real_senses = page.locator('.sense-item:not(#default-sense-template):not(.default-sense-template)')
     sense_count_before = real_senses.count()

@@ -14,6 +14,8 @@ import json
 import os
 import time
 
+from tests.e2e.wait_helpers import wait_for
+
 def _get_base_url(flask_test_server):
     """Extract base URL from flask_test_server fixture which returns (url, project_id)."""
     if isinstance(flask_test_server, tuple):
@@ -180,7 +182,8 @@ class TestValidationRulesCRUD:
         add_button.click()
 
         # Wait for rule to appear in list
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() >= 1,
+                 message='rule row in list after add')
 
         # Check that a new row appears in the rules table
         rule_rows = page.locator("#rules-list-container tbody tr")
@@ -194,12 +197,14 @@ class TestValidationRulesCRUD:
         add_button = page.locator("button#rules-list-add")
         if page.locator("#rules-list-container tbody tr").count() == 0:
             add_button.click()
-            page.wait_for_timeout(500)
+            wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() >= 1,
+                     message='rule row in list after add')
 
         # Click on a rule row to select it
         first_row = page.locator("#rules-list-container tbody tr").first
         first_row.click()
-        page.wait_for_timeout(300)
+        wait_for(page, lambda: page.locator("#rule-editor-container").is_visible(),
+                 timeout_ms=3000, message='rule editor visible after row click')
 
         # Check that editor is populated (look for form fields)
         rule_editor = page.locator("#rule-editor-container")
@@ -212,12 +217,14 @@ class TestValidationRulesCRUD:
         # First, add a rule
         add_button = page.locator("button#rules-list-add")
         add_button.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() >= 1,
+                 message='rule row in list after add')
 
         # Select the rule
         first_row = page.locator("#rules-list-container tbody tr").first
         first_row.click()
-        page.wait_for_timeout(300)
+        wait_for(page, lambda: page.locator("#rule-editor-container").is_visible(),
+                 timeout_ms=3000, message='rule editor visible after row click')
 
         # Find the name input and change it
         name_input = page.locator('input[name="name"]')
@@ -225,8 +232,6 @@ class TestValidationRulesCRUD:
             # Clear and enter new name
             name_input.fill("")
 
-            # Wait a moment then fill
-            page.wait_for_timeout(100)
             name_input.fill("Test Rule Updated")
 
             # Check for dirty indicator
@@ -255,7 +260,11 @@ class TestValidationRulesCRUD:
             # Handle confirm dialog
             page.once("dialog", lambda dialog: dialog.accept())
             delete_button.click()
-            page.wait_for_timeout(500)
+            try:
+                wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() < initial_count,
+                         timeout_ms=2000, message='row removed after delete')
+            except AssertionError:
+                pass  # empty-state markup may keep a placeholder row; the assert below decides
 
             # Check count decreased (if there was more than one rule)
             new_count = page.locator("#rules-list-container tbody tr").count()
@@ -282,7 +291,11 @@ class TestValidationRulesCRUD:
 
         if duplicate_button.is_visible():
             duplicate_button.click()
-            page.wait_for_timeout(500)
+            try:
+                wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() > initial_count,
+                         timeout_ms=2000, message='row added after duplicate')
+            except AssertionError:
+                pass  # the assert below decides
 
             # Check count increased
             new_count = page.locator("#rules-list-container tbody tr").count()
@@ -295,7 +308,8 @@ class TestValidationRulesCRUD:
         # Add a new rule first
         add_button = page.locator("button#rules-list-add")
         add_button.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() >= 1,
+                 message='rule row in list after add')
 
         # Find and click the checkbox for first row
         checkbox = page.locator("#rules-list-container tbody tr").first.locator(
@@ -423,7 +437,8 @@ class TestTemplateInitialization:
         init_button.first.click()
 
         # Wait for modal to appear
-        page.wait_for_timeout(1000)
+        wait_for(page, lambda: page.locator("#template-list").count() > 0,
+                 timeout_ms=5000, message='template modal rendered')
 
         # Check template list element exists
         template_list = page.locator("#template-list")
@@ -485,12 +500,14 @@ class TestRuleTesting:
         close_any_modal(page)
         add_button = page.locator("button#rules-list-add")
         add_button.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator("#rules-list-container tbody tr").count() >= 1,
+                 message='rule row in list after add')
 
         # Select the rule
         first_row = page.locator("#rules-list-container tbody tr").first
         first_row.click()
-        page.wait_for_timeout(300)
+        wait_for(page, lambda: page.locator("#rule-editor-container").is_visible(),
+                 timeout_ms=3000, message='rule editor visible after row click')
 
     def test_test_rule_panel_visible(self, page):
         """Test that test rule panel container exists."""

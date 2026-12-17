@@ -110,7 +110,6 @@ class TestRangesEditorCRUD:
 
         # Click on the Elements tab to reveal elements container
         page.click('#elements-tab')
-        page.wait_for_timeout(500)
 
         # Wait for elements container to be visible (it loads asynchronously)
         elements_container = page.locator('#elementsContainer')
@@ -143,7 +142,6 @@ class TestRangesEditorCRUD:
 
         # Click on the Elements tab to reveal elements container
         page.click('#elements-tab')
-        page.wait_for_timeout(1000)
 
         # Wait for Alpine to render the elements WITH their edit buttons
         # (items render before their action buttons).
@@ -215,7 +213,6 @@ class TestRangesEditorCRUD:
 
         # Click on the Elements tab to reveal elements container
         page.click('#elements-tab')
-        page.wait_for_timeout(500)
 
         # Wait for elements container to load
         elements_container = page.locator('#elementsContainer')
@@ -329,18 +326,12 @@ class TestRangesEditorCRUD:
         # Search for 'grammar' - should match 'grammatical-info' range
         search_input.fill('grammar')
 
-        # Wait for filtering to happen
-        page.wait_for_timeout(500)
-
         # Verify search input has the value
         search_value = search_input.input_value()
         assert search_value == 'grammar', f"Expected search value 'grammar', got '{search_value}'"
 
         # Clear search
         search_input.fill('')
-
-        # Wait for table to restore
-        page.wait_for_timeout(500)
 
         # All rows should be visible again
         all_rows = page.locator('#rangesTable tbody tr')

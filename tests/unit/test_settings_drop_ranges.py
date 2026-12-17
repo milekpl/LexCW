@@ -7,7 +7,7 @@ DictionaryService.install_recommended_ranges() after drop_database_content().
 """
 
 import pytest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 
 @pytest.fixture
@@ -16,7 +16,15 @@ def drop_client(db_app):
     db_app.config["WTF_CSRF_ENABLED"] = False
     svc = MagicMock()
     db_app.dict_service = svc
-    yield db_app.test_client(), svc
+    # /settings/drop-database is now admin-gated (session-only, fix 2):
+    # mock an admin user for the request.
+    dummy = MagicMock()
+    dummy.is_admin = True
+    # Keep the pre-drop safety backup deterministic (no real BaseX I/O).
+    with patch("app.utils.auth_decorators.get_current_user", return_value=dummy), \
+         patch("app.routes.settings_routes_clean._pre_destructive_backup",
+               return_value={"skipped": True, "file_path": None, "error": None}):
+        yield db_app.test_client(), svc
 
 
 def test_drop_ranges_installs_recommended(drop_client):
@@ -43,3 +51,38 @@ def test_plain_drop_does_not_install(drop_client):
     assert resp.status_code == 200
     svc.drop_database_content.assert_called_once_with()
     svc.install_recommended_ranges.assert_not_called()
+
+
+def test_pre_drop_backup_failure_aborts(db_app):
+    """Fix 2/3: if the pre-drop backup fails, the drop must not run."""
+    db_app.config["REQUIRE_AUTH"] = False
+    db_app.config["WTF_CSRF_ENABLED"] = False
+    svc = MagicMock()
+    db_app.dict_service = svc
+    dummy = MagicMock()
+    dummy.is_admin = True
+    with patch("app.utils.auth_decorators.get_current_user", return_value=dummy), \
+         patch("app.routes.settings_routes_clean._pre_destructive_backup",
+               return_value={"skipped": False, "file_path": None,
+                             "error": "BaseX not reachable"}):
+        client = db_app.test_client()
+        resp = client.post("/settings/drop-database", json={"action": "drop"})
+    assert resp.status_code == 500
+    assert resp.get_json()["success"] is False
+    assert "was NOT dropped" in resp.get_json()["error"]
+    svc.drop_database_content.assert_not_called()
+
+
+def test_non_admin_drop_forbidden(db_app):
+    """Fix 2: a normal logged-in user must not reach drop-database."""
+    db_app.config["REQUIRE_AUTH"] = False
+    db_app.config["WTF_CSRF_ENABLED"] = False
+    svc = MagicMock()
+    db_app.dict_service = svc
+    dummy = MagicMock()
+    dummy.is_admin = False
+    with patch("app.utils.auth_decorators.get_current_user", return_value=dummy):
+        client = db_app.test_client()
+        resp = client.post("/settings/drop-database", json={"action": "drop"})
+    assert resp.status_code == 403
+    svc.drop_database_content.assert_not_called()

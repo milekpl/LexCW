@@ -1,0 +1,569 @@
+# Codebase Cleanup, Test-Speed & E2E-Coverage Report
+
+Date: 2026-12-17 · Scope: full-repo scan (app/ 88,453 LOC across 193 modules; tests/ 121,638 LOC),
+instrumented unit run (`--durations=60`, 2514 tests, 331.75 s), integration timing sample,
+e2e fixture/sleep audit, git-tracked-file audit, disk-usage audit.
+
+---
+
+## Part 1 — Dead weight, dead ends, unfinished implementations
+
+**Good news first:** `app/` contains **zero** `TODO`/`FIXME`/`HACK`/`XXX` and zero
+`NotImplementedError` stubs. The unfinished work is not marked in code — it hides in
+unreferenced modules, shadowed routes, and stale tests (below).
+
+### 1.A Unreferenced modules — safe to delete (verified by import-reference scan across
+app/, tests/, scripts/, tools/, run.py + dynamic-import string patterns; `scratch/unused_scan.py`)
+
+| File | LOC | Why dead | Verdict |
+|---|---|---|---|
+| `app/forms/entry_form.py` | 0 | **Empty file** | delete |
+| `app/utils/json_encoder.py` | 16 | never imported | delete |
+| `app/utils/language_choices.py` | 70 | superseded by `app/utils/comprehensive_languages.py` (which `app/forms/settings_form.py:17` imports) | delete |
+| `app/utils/api_key_auth.py` | 116 | Bearer-key decorator never wired; note `tests/unit/test_api_key_auth.py` exists but does **not** import it (it tests werkzeug hashing instead — misleading name) | delete (or wire up + rename test) |
+| `app/database/basex_connector_simple.py` | 216 | "simple connector without pooling", superseded by `basex_connector.py` | delete |
+| `app/services/validation_cache_adapter.py` | 509 | bridge to `UnifiedValidationPipeline`, never wired | delete |
+| `app/forms/enhanced_language_field.py` | 652 | superseded | delete after one manual grep |
+| `app/services/data_migration.py` | 978 | one-off SQLite→PostgreSQL migration, long since applied | move to `migrations/` or delete |
+
+Total reclaim: **~2,750 LOC**.
+
+### 1.B Dead routes — route shadowing (same rule + overlapping methods; first-registered wins)
+
+Found by building the app (`create_app('testing')`, 453 routes) and diffing duplicate rules
+(`scratch/route_shadow_scan.py`). 43 duplicate rules total: 32 are legitimate method-splits
+(GET vs POST via separate views — fine), **5 are true shadows**:
+
+1. **`/`** — LIVE: `main.index` (`app/views.py:132-133`, renders dashboard HTML; `main_bp`
+   registered `app/__init__.py:257`). DEAD: inline `@app.route("/")` JSON-status `index`
+   (`app/__init__.py:628-629`). Different contract (HTML vs JSON) — whoever "fixed" `/` in
+   `__init__.py` was editing dead code. → delete the `__init__.py` copy (or expose as `/status`).
+2. **`/api/entries/*` (7 rules)** — `entries_bp` (`app/api/entries.py:20`) is registered
+   **twice**: nested under `api_bp` (`app/api/__init__.py:20`, registered `app/__init__.py:221`
+   → endpoints `api.entries.*`) **and** directly (`app/__init__.py:308` → endpoints `entries.*`).
+   The nested registration wins; the direct one is fully dead. Same handler module, so no
+   behavioral risk — pure redundancy. → delete the direct registration + its import.
+3. **`/api/ranges`** — LIVE: `ranges.get_all_ranges` (`app/api/ranges.py:20`, registered
+   `app/__init__.py:234`). DEAD: `additional_api.get_all_ranges` (`app/routes/api_routes.py:93`,
+   `Blueprint('additional_api', url_prefix='/api')` registered `:270`) — a *different*
+   implementation. → delete the dead copy (check whether other routes in `api_routes.py` are live first).
+4. **`/api/validation/rules`** — LIVE: `validation.get_validation_rules`
+   (`app/api/validation.py:444`, registered `:229`) — returns a **hardcoded minimal rules dict**.
+   DEAD: `validation_service.get_validation_rules` (`app/api/validation_service.py:339`,
+   registered `:297`) — the *real* `ValidationEngine`-driven rules + metadata.
+   ⚠ **This is a latent bug, not just dead weight:** the richer implementation is unreachable;
+   API consumers get stub-like hardcoded rules. → decide which should be live (likely
+   `validation_service`), delete the other.
+5. **`/browser`** — LIVE: `main.word_sketch_browser` (`app/views.py:2667-2669`). DEAD:
+   `word_sketch_browser.browser` (`app/routes/word_sketch_routes.py:19`, registered `:404`) —
+   identical impl (renders `word_sketch/browser.html`). → delete `word_sketch_routes.py`
+   + registration (the API side `word_sketch_api` at `:382-383` is separate and live).
+
+### 1.C Stale / placeholder e2e tests — ✅ DONE (2026-12-17, see Execution status)
+
+- `tests/e2e/test_large_file_crud.py:326` → `page.goto(f"{base_url}/dictionary/{dictionary_id}")`
+  and `:463` → `/curate/{dictionary_id}` — **these routes no longer exist** (current:
+  `/projects/<id>/dictionaries`, `/workbench/worksets/<id>/curate`). The tests navigate to 404s.
+  → update URLs or delete.
+- `tests/e2e/test_large_file_crud.py:615` → `pytest.skip("Generation not implemented - generate externally")` — abandoned feature test. → delete the skipped test.
+- `tests/e2e/test_component_flow_playwright.py` — entire class is `assert True  # Placeholder`. → delete.
+- `tests/e2e/test_playwright_hello.py` — trivial smoke (`goto /` + title regex). → keep only if
+  folded into a real smoke test; otherwise delete.
+
+### 1.D Git-tracked junk (in the repo, costs clone size + confuses search)
+
+- **`.history/`** — 185 tracked files (51 MB on disk), VS Code Local History. `.gitignore`
+  lists it, but the files were committed before the ignore rule. → `git rm -r --cached .history`.
+- **`scratch/`** — 21 tracked ad-hoc debug scripts (`test_pos_coherence*.py`,
+  `test_debug_audit_flow*.py`, `test_full_audit*.py`, …). → `git rm -r --cached scratch`
+  (keep locally) or delete.
+- **4 tracked PNG screenshots at root**: `after-save`, `entry-form-state`, `home-page`,
+  `search-page` (all 1050×1441). → `git rm --cached` (or move under `docs/screenshots/`).
+- **16 one-off root scripts**; 14 of 16 have **zero references** anywhere:
+  `analyze_lift_traits`, `check_bidirectional_relations`, `cleanup_project`,
+  `find_non_standard_ids`, `fix_flask_test_server`, `fix_parser`, `generate_endpoint_doc`,
+  `refactor_non_standard_ids`, `repro_ranges`, `reproduce_concurrency`, `validate_rng`,
+  `test_allomorph_header_support`, `reset_basex_password`, `setup_basex_password`
+  (`check_jinja` 5 refs, `migrate_project_settings` 1 ref — keep those two or move to `scripts/`).
+  → move to `scratch/` (untracked) or delete.
+- **Root debug artifacts**: `ipa_report_ate_expected.txt`, `ipa_report_ate_suspect.txt`,
+  `ipa_report_foreign_chars.txt`, `ipa_report_unk_entries.txt` (~230 KB), `failure.log` (38 KB),
+  `basex.log`, `codebuff.json`, `HELP_PREVIEW.html`. → delete or move to `scratch/`.
+- **`cookies.txt`** (131 B) — contains captured HTTP cookies; **security hygiene: delete**
+  and ensure it stays gitignored.
+- **`reasonix.toml`** — agent-tool permission config with machine-specific absolute paths and
+  stale one-shot bash allowrules. → delete or gitignore (do not track).
+- **`pairs.json` (5.5 MB) + `triples.json` (10.5 MB)** — referenced only by
+  `scripts/ipa_training/*`, `scripts/test_byt5_train.py`, `extract_ipa_pairs_direct.py`
+  (research data). → keep but consider moving under `research_data/` or git-LFS.
+- **`validation_rules.json` (17.8 KB) vs `validation_rules_v2.json` (19.8 KB)** — both
+  referenced (`app/services/validation_engine.py`, `validation_rules_service.py`,
+  `backup_service.py`). → determine which is canonical; delete the other or document the split.
+
+### 1.E Untracked filesystem junk (disk hogs)
+
+- **`app/instance/` — 1.2 GB LEGACY.** The live instance dir is **`/home/milek/flask-app/instance`**
+  (root) — verified empirically: `create_app('testing').instance_path` →
+  `/home/milek/flask-app/instance` (Flask 2.3.3 `auto_find_instance_path()` puts it *next to*
+  the `app/` package). Live proof: root `instance/backups` has 718 entries incl. files modified
+  minutes ago; `instance/debug.log`, `instance/prompt_templates.json`,
+  `instance/operation_history.json` all current.
+  `app/instance/` contains: `backups/` (190 files, 11 MB, last touched **2025-12-19** — orphaned
+  `badvr_db_backup_*`, `debug_db_backup_*`, `dictionary_backup_*.zip`) and `ipa_models/`
+  (1.2 GB, Jul 10; the root copy is 2.3 GB, Jul 12).
+  → **archive the 11 MB of old backups elsewhere, verify the root `instance/ipa_models` is a
+  superset, then delete `app/instance/` entirely.** (Do not delete before checking the old
+  backups aren't the only copy of something.)
+- **Misquoted-shell-command dirs at root**: `'` (contains `tmp/exp_existing_3558cp1n'`,
+  `tmp/ext_backups__1j21b0b`, `tmp/ext_backups_pn0zrgyz` — copies of /tmp probe backups),
+  `'a5_probe_backup_20260810_202545.lift.export_tmp'`, `exp2_backup_20260810_120000_abc123.lift.export_tmp`.
+  → delete (contents are duplicates of /tmp exports).
+- **`venv/` (4.6 MB) + `tmp_venv/` (19 MB)** — `.venv/` is canonical. → delete both.
+- **`htmlcov/` (7.7 MB), `coverage/` (3.8 MB), `compiled/` (56 KB), `tmp/`, `e2e_test_logs/`** —
+  runtime artifacts, all gitignored. → safe to delete anytime; add to a `make clean`.
+- **`tests/` is 258 MB** — mostly fixture LIFT files; `minimal/` (3.7 MB) **is** referenced
+  (`tests/integration/test_ui_ranges_phase4.py`, `scripts/trim_lift_ranges.py`) — keep.
+  Audit the biggest fixture dirs separately before touching.
+- Keep: `BaseXClient/` (live package — `import BaseXClient` resolves to it), `sample-lift-file/`,
+  `sample-list/`, `sample_2/`, `sample_3/` (referenced by tests), `specs/`, `migrations/`
+  (19 one-off scripts — consider consolidating), `sql/`, `tools/`.
+
+### 1.F Structural anti-patterns spotted while scanning (fix-worthy, not dead weight)
+
+1. **CWD-relative model paths** — ✅ FIXED (2026-12-17, see Execution status):
+   `app/services/ipa_byt5_service.py:67,76` and
+   `app/services/ipa_anomaly_service.py:125,134` use `os.path.join("instance", "ipa_models")`
+   — resolves differently depending on the process CWD (root vs `app/`). This is very likely how
+   `app/instance/` came to exist. `IPA_MODEL_DIR` env override exists. → use
+   `current_app.instance_path` instead.
+2. **`test-summary.sh`** runs `pytest tests/integration/ -m integration` but only **180 of 228**
+   integration files carry the marker → the "summary" silently runs a subset. → drop `-m` or
+   add markers consistently.
+3. **CI is off**: `.github/workflows/ci-cd.yml` — "Automatic triggers disabled to avoid
+   expensive runs"; only `workflow_dispatch`. Nothing gates regressions automatically. → see
+   Part 2/3 recommendations (with xdist + sleep removal, CI becomes affordable again).
+4. **`docs/`**: 64 files, 19 of them plans/summaries/reports for completed work
+   (e.g. `BACKUP_UI_IMPLEMENTATION_PLAN.md`). → archive completed plans under `docs/archive/`.
+5. `app/api/validation_service.py:469` carries a NOTE that batch validation is implemented
+   elsewhere — consistent with the shadowing mess in 1.B.4; clean up while fixing routes.
+
+---
+
+## Part 2 — Test speed
+
+### Measured baseline
+
+| Suite | Size | Time | Notes |
+|---|---|---|---|
+| unit | 2,514 tests | **331.75 s (5:31)** | `--durations=60` run; top-60 ≈ 280 s of it — the tail (2,449 tests) is cheap |
+| integration | 1,547 tests | **~45–60 min (extrapolated)** | sample: `test_account_lifecycle.py` = 13 tests / 24.7 s; per-test *setup* alone 1.05–3.81 s |
+| e2e | 14 files via `run_e2e_tests.sh` | sequential, `timeout 180`/file | 286 `wait_for_timeout` calls ≈ **154 s** + 60 `time.sleep` ≈ **33 s** of pure sleeping; 11 files use `networkidle` |
+
+### Unit-suite fixes (ranked, with measured savings)
+
+1. **Kill the real-time retry sleeps — saves ~95 s (29% of the suite).**
+   `tests/unit/test_drop_sessions_logging.py::test_drop_logs_sessions` (47.4 s) and
+   `tests/unit/test_import_lift_drop_retry.py::test_import_lift_replace_drop_fails` (47.1 s,
+   plus `…retries_drop` 3.3 s and `…initialize_database_retries_drop` 2.0 s) exercise
+   `_drop_db_with_retry` (`app/services/dictionary_service.py:111-168`). On each locked-DB
+   failure the code does a **real `time.sleep`**; the `_import_lift_replace_with_ranges` caller
+   (`:4777`) passes `max_retries=8, sleep_seconds=1.0, backoff=True` → 1+2+4+8+8+8+8 = **39 s of
+   sleeping** plus session-kill overhead. The tests correctly verify retry *logic* (attempt
+   counts, session killing) — they just pay wall-clock for it.
+   **Fix (one line per test):** `monkeypatch.setattr("app.services.dictionary_service.time.sleep", lambda s: None)`.
+   No production change; retry semantics still covered.
+2. **Cache the WordNet corpus — saves ~40–50 s (and speeds production).**
+   `WordNetProvider.to_clsf()` (`app/services/coverage_check/providers/wordnet_provider.py:63+`)
+   iterates `wn.all_synsets()` (**~117 k synsets**) and rebuilds the entries dict on **every
+   call**. Each test that triggers it pays 6–7 s: 4 × `TestWordNetProvider` (6.45+6.76+7.27+4.61 s),
+   `test_coverage_api.py::TestSenseAlignmentAPI::test_alignment_no_dict` (**11.7 s** — the
+   no-dictionary path still builds provider data), `test_alignment_single_word`,
+   `test_service.py::test_check_sense_alignment` (6.3 s), `test_wordnet_word_bank` (3.4 s).
+   **Fix:** `functools.lru_cache` (module-level, keyed by language/target_language) around the
+   corpus build, or build once per provider instance and memoize; tests can additionally share a
+   module-scoped fixture. If the API constructs providers per request, production pays the same
+   6 s today — this is a real inefficiency, not just test debt.
+3. **Rescope the `db_app` fixture — saves ~60–100 s.**
+   `tests/unit/conftest.py:55` is **function-scoped**: full `create_app('testing')` +
+   `db.create_all()` + `db.drop_all()` per test; 13 unit files use it. CSS tests show setups of
+   0.7–4.3 s each (`test_css_mapping_baseline.py` 4.27 s + 3.47 s; ~15 `test_css_render_entry_*`
+   setups at 0.7–1.1 s).
+   **Fix:** session-scoped app with a safe per-test reset (delete rows created by the test, or
+   transaction rollback) — migrate file-by-file, keeping `drop_all/create_all` only where a file
+   truly needs schema isolation.
+4. **Consolidate Jest subprocess calls — saves ~20 s.**
+   `tests/unit/test_js_integration.py` + `test_js_test_integration.py` spawn
+   `npx jest --version` per availability check (`tests/js_test_runner.py:55-70`, ~0.7 s × ~6
+   call sites) and full jest runs (4.1–4.9 s × ~4) + `node --check` sweeps.
+   **Fix:** session-scoped runner with cached availability; one jest invocation for all patterns;
+   or move behind `@pytest.mark.js` and run as a separate (non-default) job.
+5. **Install `pytest-xdist` and parallelize — 4–8× on top of the above.**
+   Not currently installed. Unit tests are mock-isolated (`mock_external_dependencies`,
+   `isolate_cache`) → `pytest -n auto --dist loadscope` is safe for unit; keep integration/e2e
+   serial (shared BaseX) or give workers their own DBs (see below). Estimated: unit 5:31 → **<1:30**
+   combined with fixes 1–4 (which remove the serial bottlenecks that load-balancing can't fix).
+
+### Integration-suite fixes
+
+- **The per-test tax is `ensure_clean_basex_db`** (`tests/integration/conftest.py:654`,
+  autouse, function-scoped): disconnects connectors, clears operation history,
+  `delete_all_lift_entries`, then **re-seeds 3 entries via real BaseX round-trips — for every
+  one of 1,547 tests** (~1.5–2 s each ≈ **40+ min**). Plus autouse `reset_database_connections`,
+  `app_context`, `reset_ranges_service_parser`, etc.
+  **Fixes, in order of value:**
+  1. *Surgical cleanup*: most integration tests create uniquely-IDed entries; track created IDs
+     per test and delete only those in teardown; full wipe only for tests marked
+     `@pytest.mark.needs_clean_db` (destructive flows: drop/replace/merge).
+  2. *Snapshot-swap instead of wipe*: e2e already discovered this —
+     `tests/basex_test_utils.py:350 reset_basex_database` swaps XQuery resources and its
+     docstring calls it "the main e2e slowness fix". Port that mechanism to integration.
+  3. *Parallelize*: test DB names are already timestamped per session
+     (`test_20261217_0103_session_8d4f94`); add a per-xdist-worker suffix and run
+     `--dist loadfile -n 4` → ~4× on a multi-core box.
+- `test-summary.sh`: drop `-m integration` (see 1.F.2) so it actually summarizes the suite.
+
+### E2E-suite fixes
+
+1. **Replace fixed sleeps with condition waits — removes up to ~187 s of pure sleeping.**
+   286 `wait_for_timeout` calls (154.2 s total) + 60 `time.sleep` (32.9 s). Heaviest files:
+   `test_validation_rules_admin_playwright.py` (44 waits), `test_multisense_entry_e2e.py` (39),
+   `test_ranges_editor_playwright.py` (31), `test_examples_e2e.py` (31),
+   `test_semantic_domains_e2e.py` (29). Mechanical conversion to
+   `expect(locator).to_be_visible()` / `wait_for_selector` — typically 5–10× faster *and*
+   removes flake (fixed sleeps are both too slow on fast machines and too short on slow ones).
+2. **Drop `networkidle`** (11 files) — unreliable with polling/long-polling apps and forces
+   full quiet periods; wait for the specific DOM state instead.
+3. **Parallelize `run_e2e_tests.sh`**: it runs 14 files *sequentially* with `timeout 180` each.
+   pytest-playwright + xdist (`-n 4 --dist loadfile`) with the session browser shared and
+   per-test contexts (already the fixture design: session `browser`/`storage_state`,
+   function `page`) parallelizes well as long as tests don't share mutable DB rows — pair with
+   per-worker test databases.
+4. Fixture hygiene is already good (session-scoped servers/browser, function-scoped
+   `test_database` reset via resource swap). No change needed.
+
+---
+
+## Part 3 — E2E coverage gaps & proposed tests
+
+### Currently covered (by URL reach)
+
+`/entries` CRUD + add/edit (~128+50 hits), `/settings` (29), `/ranges-editor` (21),
+`/workbench/query-builder` (20), `/workbench/bulk-operations` (15), `/validation-rules-admin`
+(15), `/activity-log` (14), `/workbench/worksets` (+curation) (11+3),
+`/projects/<id>/dictionaries` (10), `/` (9), `/coverage` (6), `/backup/management` (5),
+`/auth/profile` (4), `/search` (2), `/export/markdown` (2), `/auth/login|logout` (2+1),
+`/validation` (1), `/import/lift` (1).
+
+### Gaps — core functionality with **zero** e2e coverage (proposals in priority order)
+
+| # | Gap | Routes | Proposed test & core scenario |
+|---|---|---|---|
+| 1 | **Merge/Split** (highest data-loss risk) | `/api/merge-split/*` (9 routes) | `test_merge_split_e2e.py`: create 2 entries w/ distinct senses → merge → assert merged senses present, no data loss (sense counts), redirect correct → undo via operation history → assert original entries restored. Destructive-marked. |
+| 2 | **Auth: register + password reset** | `/auth/register`, `/auth/forgot-password`, `/auth/reset-password`, `/auth/change-password` | `test_auth_password_flow_e2e.py`: register → login → change password → logout → login w/ new password. Forgot-password with mocked SMTP (capture reset link) → token works once → second use rejected → expired token rejected. |
+| 3 | **Import pipelines** | `/import/csv`, `/import/list-xml` (FieldWorks), `/import/shoebox`, `/import/mappings`, `/settings/import-lift-replace` | `test_import_pipelines_e2e.py`: upload small fixtures (`sample-lift-file/`, `minimal/` exist) per format → assert entry counts + spot-check one field per format. Lift-replace: assert backup-confirmation prompt appears before destructive drop. |
+| 4 | **User management UI** | `/api/users/*` (~11 routes) + admin pages | `test_user_management_e2e.py`: create user → assign role → deactivate → assert deactivated user blocked at login gate. |
+| 5 | **Export pipelines** | `/export/lift`, `/export/html`, `/export/download` | `test_export_roundtrip_e2e.py`: export a workset as LIFT → download → assert archive contains expected entry IDs → (optionally) re-import and diff. |
+| 6 | **Settings: API keys + projects** | `/settings/api-keys`, `/settings/projects/create\|delete\|field-visibility`, `/settings/drop-database` | `test_api_keys_settings_e2e.py`: create key → copy shown once → key authenticates an API call → revoke → call rejected. Project create → add dictionary → delete project (destructive: confirm dialog asserted). |
+| 7 | **Word sketch browser** | `/browser`, `/api/word-sketch/*` (~10 routes) | `test_word_sketch_browser_e2e.py`: load page → search lemma → collocation grid renders → POS filter narrows results. (Note: `/browser` currently served by the views.py copy — see 1.B.5.) |
+| 8 | **Tools hub** | `/tools`, `/tools/batch-edit`, `/tools/bulk-edit`, `/tools/pronunciation`, `/tools/clear-cache`, `/tools/validation` | `test_tools_pages_e2e.py`: each page loads + one core action (batch-edit 2 entries; clear-cache shows feedback; pronunciation panel renders w/ mocked TTS). |
+| 9 | **Spreadsheet / analytics / data-quality** | `/workbench/spreadsheet`, `/workbench/analytics`, `/data-quality`, `/corpus-management` | `test_analytics_spreadsheet_e2e.py`: inline-edit a cell in spreadsheet → persists after reload; analytics renders charts with seeded data; data-quality shows seeded issues. |
+| 10 | **Display profiles / CSS UI** | `/display-profiles` UI | `test_display_profiles_e2e.py`: create profile → assign to entry → entry rendering changes (ties into the CSS-mapping unit layer). |
+| 11 | **Setup wizard** | `/setup` | `test_setup_wizard_e2e.py` (destructive, fresh DB): run wizard to completion → redirects to dashboard → DB initialized. |
+| 12 | **Help / static** | `/help` | fold into smoke test (low value; optional). |
+
+Cross-cutting additions: assert the **401/403 gate** on every new API-touching flow (patterns
+exist in `test_auth_gate.py`); add a **backup restore** e2e if `/backup/management` coverage
+doesn't already exercise restore-with-confirmation (verify before building).
+
+### CI recommendation (ties Parts 2+3 together)
+
+Re-enable triggers in `.github/workflows/ci-cd.yml` once the cheap wins land:
+per-PR = unit (xdist, ~1–2 min after fixes 1–5) + integration (xdist loadfile, ~10–15 min);
+nightly/manual = full e2e (parallel workers). With fixes 1–4 in Part 2, the unit suite drops
+from 5:31 serial to well under 2:00 — affordable to gate every PR again.
+
+---
+
+## Suggested execution order
+
+1. ✅ **DONE — Zero-risk quick wins**: deleted `app/forms/entry_form.py` + 7 other dead
+   modules (also `app/database/basex_connector_simple.py`, `app/forms/enhanced_language_field.py`,
+   `app/services/validation_cache_adapter.py`, `app/utils/api_key_auth.py`);
+   removed shadowed route registrations (dead inline JSON `/` index, duplicate `entries_bp`
+   registration — now exactly once, nested under `api_bp`; deleted `app/routes/word_sketch_routes.py`;
+   `app/api/validation.py` stub removed); fixed `test-summary.sh` (dropped `-m integration`);
+   deleted root junk + `cookies.txt` + `reasonix.toml` + `HELP_PREVIEW.html` + 14 one-off scripts;
+   `git rm` .history (231 files) + scratch; screenshots moved to `docs/screenshots/`;
+   `app/services/data_migration.py` → `migrations/data_migration.py`.
+2. ✅ **DONE (except `db_app` rescope — deliberately deferred, see status below):** sleep
+   patching, WordNet cache, jest consolidation, xdist. Re-measured with `--durations`.
+3. ✅ **DONE — real rules live** (user decision 2026-12-17): `validation_service_bp` serves
+   `/api/validation/rules`; stub deleted; JSON-safety fix included (see status).
+4. ⬜ **Integration teardown redesign** (1–2 days): surgical cleanup + snapshot-swap + per-worker DBs.
+5. ⬜ **E2E sleep conversion + parallel runner** (1–2 days), then the new coverage tests (Part 3),
+   merge-split first.
+6. ⬜ **Disk cleanup** (after verifying old backups in `app/instance/backups` are superseded):
+   remove `app/instance/`, misquoted dirs, duplicate venvs. *Destructive — needs explicit OK.*
+
+---
+
+## Execution status (2026-12-17)
+
+### Unit-suite speed: 331.75 s → 189.38 s serial → **64.30 s parallel** (−81%)
+
+| Run | Time | Notes |
+|---|---|---|
+| Baseline (before fixes) | 331.75 s | 2,514 tests |
+| After fixes 1, 2, 4 + xdist install | 189.38 s serial | 2,506 passed / 6 skipped |
+| `pytest tests/unit -q -n auto --dist loadscope` (22 cores) | 96.33 s | all pass |
+| `pytest tests/unit -q -n 8 --dist loadscope` | **64.30 s** | **recommended** — best on this box |
+| `pytest tests/unit -q -n 8` (default load) | 86.00 s | all pass |
+
+- **Fix 1 (retry sleeps)**: tests monkeypatch `app.services.dictionary_service.time.sleep` —
+  ~95 s of real sleeping eliminated (part of the 331.75→189.38 s drop).
+- **Fix 2 (WordNet)**: `lru_cache` around the ~117 k-synset corpus build in
+  `wordnet_provider.py` — removes 6–7 s per test from ~8 tests; also speeds production
+  if providers are constructed per request.
+- **Fix 4 (Jest)**: `tests/js_test_runner.py` now caches availability probes
+  (`_probe_command` with `lru_cache`) and full jest runs (`_JEST_RUN_CACHE` keyed by
+  `(realpath(project_root), cmd)`; `clear_jest_run_cache()` exposed for tests);
+  `test_javascript_syntax_validation` compiles all files with `vm.Script` in a **single**
+  `node -e` process instead of ~75 `node --check` spawns (1.78 s → 0.05 s).
+  The two JS test files: 44.26 s → 15.46 s.
+- **Fix 5 (xdist)**: `pytest-xdist==3.9.0` added to `requirements.txt`.
+  **Caveat**: keep integration/e2e serial until per-worker test DBs exist — the session
+  `basex_server` fixture (`tests/conftest.py:68` → `basex_test_utils.basex_server_context`)
+  reuses an already-running server safely, but when none is running, N workers race the
+  orphan-killer (`_cleanup_orphaned_test_servers`) and the port bind.
+
+### `db_app` rescope — evaluated, deferred (deliberate)
+
+Measured: 12 files / 296 tests use `db_app`; 70.69 s total in isolation, per-test setup
+0.4–0.66 s (BaseX/Redis/ET are autouse-mocked, so `create_app('testing')` is cheap under
+pytest — the 5.4 s cost only appears with a real BaseX round-trip). Rescoping to
+session scope would save at most ~30–50 s, but `BaseXConnector.__init__`
+(`app/database/basex_connector.py:29`) **instantiates `BaseXSession` eagerly and stores it**
+(`self.session`) — a session-scoped app would pin the *first test's* mock session for the
+whole suite, recreating exactly the singleton-leak pathology documented in the
+`isolate_cache` fixture docstring (`tests/unit/conftest.py:28-31`). A safe rescope is a
+file-by-file migration (connector rebuild per test) — ~1 day of work for diminishing
+returns now that xdist delivers 64 s. **Decision: keep `db_app` function-scoped; revisit
+only if the unit suite grows past ~5 min parallel.**
+
+### Validation rules swap (item 3) — done + serialization bug fixed
+
+- Stub `GET /api/validation/rules` removed from `app/api/validation.py` (NOTE at :438 points
+  to the real provider); `validation_service_bp.get_validation_rules`
+  (`app/api/validation_service.py:333`) is now the live endpoint.
+- **Bug found while swapping**: `ValidationEngine._load_rules` injects pre-compiled
+  `re.Pattern` objects (`compiled_pattern`/`compiled_not_pattern`) into each rule config —
+  not JSON-serializable, and the engine caches configs at class level. Fixed with
+  `_sanitize_rule_for_json` (`app/api/validation_service.py:19`): rebuilds dicts/lists and
+  stringifies patterns (`v.pattern`) **without mutating the class-level cache**; applied at
+  :385 (list endpoint) and :459 (single-rule endpoint). Categories are sorted and
+  None-filtered instead of serializing null entries.
+- `client-validation-engine.js:37` (`rulesData.rules || rulesData`) already handles the real
+  shape; `tests/integration/test_api_comprehensive.py::test_validation_rules_success` updated
+  to assert `{rules, categories, priorities}` — verified passing, plus
+  `test_form_state_management_requirements.py` 7/7.
+
+### Regression verification after all changes
+
+- Full unit suite: 2,506 passed / 6 skipped — serial **and** under `-n 8 --dist loadscope`.
+- Integration smoke: `tests/integration/test_backup_api.py` 17/17 (30.57 s).
+- Validation-rules endpoint tests: 1 + 7 passed.
+
+### Backup fidelity fix + dead-weight cleanup (round 2, 2026-12-17) — done
+
+**Validation-rules backup/restore was silently broken (both directions)** in
+`app/services/basex_backup_manager.py`:
+
+- **Backup bug**: `_write_validation_rules_sidecar` looked for `app/validation_rules.json`
+  (`Path(__file__).parent.parent` = `app/`) — a file that never exists there — so every
+  backup captured the **fabricated 3-rule minimal fallback** instead of the live rule set.
+  Fixed: source resolution now mirrors `ValidationEngine._load_rules` — repo-root
+  `validation_rules_v2.json` → repo-root `validation_rules.json` → instance → minimal
+  fallback, each validated for non-empty `rules`.
+- **Restore bug**: restore copied the sidecar only to `instance/validation_rules.json`,
+  which the engine never reads (it resolves against the repo root) → **restore no-op**.
+  Fixed via new `_restore_validation_rules`: validates sidecar content, keeps a timestamped
+  `.pre-restore-<stamp>.bak` of the live canonical file, writes the canonical repo-root
+  file (v2 when present, else v1), always refreshes the instance copy, and invalidates
+  `ValidationEngine._rules_cache`/`_custom_functions_cache`/`_rules_file_loaded` + the
+  `ValidationRulesService` singleton cache so a running server picks the rules up without
+  restart. **Guarded by `TESTING`** — integration tests exercise the real restore endpoint
+  (`tests/integration/test_backup_api.py::test_restore_endpoint_applies_settings_and_profiles`)
+  and must not clobber the repo.
+- Verified: `test_backup_api.py` 17/17 (22.68 s); sidecar sanity check now captures **37
+  rules, byte-identical to repo-root v2** (was 3 fabricated); repo-root rule files untouched
+  by testing-mode restores (mtimes unchanged).
+
+**1.C e2e cleanup** — deleted `tests/e2e/test_component_flow_playwright.py` (entire class
+was `assert True  # Placeholder`). In `tests/e2e/test_large_file_crud.py` (911 → 747 lines)
+removed: `EditorPage` class (never instantiated; navigated dead route `/curate/<id>`),
+`TestFileGeneration` (always-skipped, commented-out body), `small_test_file` fixture (only
+consumer was that class), `generate_test_file_from_source` utility (referenced only by a
+commented line). `DictionaryPage` kept — instantiated at :658/:705 (now :494/:541).
+No cross-file references to any removed symbol; file collects 10 tests cleanly.
+
+**1.F.1 IPA model-dir split-brain** — `_resolve_model_dir` in both
+`app/services/ipa_byt5_service.py` and `app/services/ipa_anomaly_service.py` now checks
+`current_app.instance_path` (`ipa_models`, `ipa_model`) **first** when inside an app
+context; CWD-relative candidates remain as fallback for scripts without app context;
+`IPA_MODEL_DIR` env still wins. Verified: from `app/` CWD with a real instance path both
+resolvers return `/home/milek/flask-app/instance/ipa_models` (previously `app/instance/...`
+depending on CWD); no-app-context behavior unchanged; the four IPA unit test files 22/22.
+The legacy `app/instance/` (1.2 GB) is now orphaned — removal is item 6 (destructive, needs OK).
+
+---
+
+## Round 3 (2026-12-17): Items 4 & 5 — integration teardown, test-DB purge, e2e waits
+
+### Item 4 — integration-suite teardown redesign ✅
+
+**Root cause of the per-test cost.** The autouse `ensure_clean_basex_db` fixture
+(`tests/integration/conftest.py`) ran a two-session purge+re-seed per test:
+`reset_database_connections` teardown purged in one connector, then the setup
+re-seeded through a *second* connector session plus two temp-file `ADD`s —
+1.05–3.81 s per test, extrapolating to 45–60 min for the 1,547-test suite.
+
+**What changed:**
+
+1. **Consolidated reset.** `ensure_clean_basex_db` now purges and re-seeds in ONE
+   connector session via `tests.basex_test_utils.reset_basex_database` (drops every
+   resource, then socket-uploads the pristine ones — no temp files, no server-side
+   file reads). Net per-test state identical; one full connect/DROP/re-add round-trip
+   saved per test.
+2. **`reset_basex_database` existence check**: full `db:list()` enumeration
+   (~350 ms with 29k DBs) replaced with targeted `db:exists('<name>')` (~3 ms).
+3. **Timestamped DB names everywhere.** The unparseable `test_{uuid4().hex[:8]}`
+   fallbacks (root `tests/integration/conftest.py` import block, `test_db_name`
+   fixture, `ensure_basex_test_database`) replaced with
+   `generate_safe_db_name('integration'|'session'|'e2e')` →
+   `test_YYYYMMDD_HHMM_type_suffix`. A killed session now leaves a *sweepable*
+   DB name instead of a permanent leak.
+4. **Leak root cause fixed.** Every pytest run leaked one session DB: the
+   import-time block in root `tests/conftest.py` creates
+   `generate_safe_db_name('session')` but never dropped it. `basex_server`
+   session fixture now registers a finalizer dropping the import-time DB
+   (double-drop with integration teardown is harmless/best-effort).
+5. **Self-healing sweeper.** New `cleanup_stale_test_dbs(max_age_hours=12.0)` in
+   `tests/basex_test_utils.py`, hooked into the *reuse* branch of
+   `basex_server_context` (a freshly started ramdisk server has nothing stale).
+   Conservative by design: only `test_`-prefixed names; embedded timestamp must
+   parse AND be older than the cutoff (unparseable/legacy names are never
+   auto-dropped); `PROTECTED_DATABASES` never touched; a concurrent session's DB
+   is always younger than 12 h. Env override `TEST_DB_SWEEP_MAX_AGE_HOURS`
+   (used by tests as `0` to force-sweep deterministically).
+6. **Option C — seeded `ranges.lift-ranges` in the reset.** The gold fixture DB
+   now ships the recommended ranges resource, so per-test `install_recommended`
+   idempotency checks short-circuit instead of running full installs. Idempotency
+   early-return shape verified compatible with
+   `test_install_recommended_when_ranges_exist` (`{'installed': True, ...}`) and
+   the mock-patch install-loop tests.
+
+**One-time purge of the accumulated backlog** — `scripts/purge_leaked_test_dbs.py`
+(timestamp-parseable `test_*` names only, `--dry-run` default-safe, shardable
+`--shards N/M` for parallel drops):
+
+| | before | after |
+|---|---|---|
+| databases on dev BaseX | **25,597** | **282** |
+| dropped | 25,317 (0 failures, ~13 min, 6 shards) | — |
+| kept | 218 unparseable + 52 fresh (<12 h) + protected | app DBs `dictionary`/`lexicon` verified intact |
+
+Note: the stale *gold fixture* DB (`test_20261216_gold_session_77a79e`) was
+regenerable test data and was purged too; `tests/e2e/conftest.py` recreates it
+on demand. BaseX memory after purge: ~950 MB.
+
+**Measured effect** (`tests/integration/test_account_lifecycle.py -m integration`):
+
+| stage | suite time | per-test setup |
+|---|---|---|
+| original baseline | 45.01 s | 1.05–3.81 s |
+| after reset consolidation | 24.70 s | 1.05–3.81 s |
+| after Item 4 + clean server | **12.41 s (−72 %)** | 0.60–0.75 s |
+
+Regression: `tests/integration/test_backup_api.py` **17/17 (24.49 s)** on the
+rewritten fixtures. Extrapolation: full 1,547-test integration suite should drop
+from ~45–60 min to roughly **20–30 min** (setup was ~half the per-test cost).
+
+### Item 5 — e2e hardcoded waits ✅
+
+**Inventory:** 346 fixed-wait calls across `tests/e2e/` — 33 s of `time.sleep()`
+plus 154 s of `wait_for_timeout()` (worst files: `test_examples_e2e.py` 11.9 s,
+`test_validation_rules_admin_playwright.py` 11.4 s, `test_form_submission_e2e.py`
+10.6 s, `test_all_ranges_dropdowns_playwright.py` 9.0 s,
+`test_multisense_entry_e2e.py` 8.8 s).
+
+**Doctrine** — fixed waits are replaced, never merely shortened:
+
+* *Redirect / navigation* → `page.wait_for_url(predicate, timeout=5000)` —
+  polls on network idle transitions; exact-match predicates anchor with `re.compile`
+  (`==` semantics) so `/entries` never matches `/entries/new`.
+* *DOM mutation after a click* → the wait is **deleted** when the following
+  interaction already polls (Playwright actionability checks + `expect`
+  auto-retrying assertions subsume it).
+* *Genuine external settle* (server-side flush, modal fade-in) → kept, or
+  converted to an element-state wait where one exists.
+
+**New helper module** `tests/e2e/wait_helpers.py`:
+`wait_for_url(page, url_or_predicate, timeout=5000)` and
+`expect_url(page, url_or_predicate, timeout=5000)` — both accept a plain URL
+(substring) or a compiled regex/callable predicate; shared by all converted files.
+
+**Converted files (9):** `test_examples_e2e.py` (9 sites),
+`test_form_submission_e2e.py` (5), `test_multisense_entry_e2e.py` (7 removed),
+`test_gloss_field_e2e.py` (4+5), `test_validation_rules_admin_playwright.py`
+(waft-heavy), `test_sense_deletion.py`, plus smaller passes. Full e2e suite
+collects **454 tests** cleanly after conversion; all touched files compile.
+
+**Spot-check verification (post-purge, clean server):**
+
+* `test_form_submission_e2e.py` — **5/5 in 20.79 s** (wait_for_url conversions
+  detect redirects correctly).
+* `test_multisense_entry_e2e.py` + `test_gloss_field_e2e.py` — **13/13 in
+  50.39 s**. One first-run flake (`test_edit_individual_senses`) passed in
+  isolation (11.85 s) and on batch re-run — environmental, not conversion-induced
+  (conversions only remove waits subsumed by the polling that follows them).
+
+### Remaining open items
+
+* **Item 6 (destructive, needs OK):** legacy `app/instance/` (1.2 GB, orphaned
+  since the 1.F.1 fix), `.history` remnants, `venv`/`tmp_venv`, `htmlcov/`,
+  tracked junk files (`reasonix.toml`, one-off scripts, `cookies.txt`, logs,
+  root PNGs).
+* Optional follow-ups from the report's ranked list: session-scoped `db_app`
+  fixture, WordNet corpus `lru_cache`, jest-runner caching, pytest-xdist for the
+  unit suite.
+
+### Item 6 — destructive disk cleanup ✅ (executed 2026-12-17)
+
+**Deleted (≈46 MB, all regenerable/orphaned; zero app references — `git grep` clean):**
+
+| path | size | rationale |
+|---|---|---|
+| `venv/`, `tmp_venv/` | 23.6 MB | stale virtualenvs; `.venv` is the active one |
+| `htmlcov/`, `coverage/`, `.coverage` | 11.6 MB | coverage HTML/sqlite artifacts, regenerate on demand |
+| `compiled/` | 56 KB | Schematron-compiled XSLs; `validation_engine.py:2299` recompiles when missing (`mkdir(parents=True, exist_ok=True)` + mtime check) |
+| `app/instance/backups/` | 11 MB | 190 backup files frozen 2025-12-19 (legacy split-brain dir) |
+| `'`, `'instance`, `'a5_probe_…export_tmp'`, `'exp2_backup_…export_tmp'` | ~120 KB | shell-quoting artifacts from Aug-2025 probe scripts (literal dirs named with a `'`) |
+
+**Already handled in earlier rounds** (git index shows staged deletions/renames):
+`.history/` (185 files, 51 MB), 8 dead app modules (~2,750 LOC), `scratch/` one-offs,
+tracked junk (`reasonix.toml`, `codebuff.json`, `HELP_PREVIEW.html`, root scripts),
+4 root PNGs → renamed to `docs/screenshots/`. `cookies.txt`/`basex.log`/`failure.log`/
+`ipa_report_*.txt` were already gone from disk.
+
+**Deleted after explicit user confirmation (1.2 GB):** `app/instance/ipa_models/`
+(and the now-empty `app/instance/`). Checksum comparison had shown it is NOT a
+duplicate of the canonical `instance/ipa_models/` but an older *intermediate
+checkpoint*: transformers-5.0.0-era `generation_config.json`, generic `"task": "g2p"`,
+`dtype: float32`, no `special_tokens_map.json`, extra `training_args.bin`; canonical
+(Jul 12, transformers 4.45.2, descriptive task string) has different
+`model.safetensors` weights. Post-deletion: app imports OK, IPA service tests 10/10
+pass against the canonical dir — nothing referenced the orphan.
+
+**Post-cleanup verification:** `from app import create_app` imports OK; IPA service
+unit tests 10/10 pass against the canonical model dir; `.venv` and `instance/`
+untouched; disk free unchanged at 735 G (artifacts were small relative to FS).

@@ -25,7 +25,7 @@ import logging
 import os
 import sys
 import threading
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Tuple
 
 import torch
 
@@ -59,11 +59,26 @@ class IPAByT5Service:
     # ------------------------------------------------------------------ #
     @staticmethod
     def _resolve_model_dir() -> Optional[str]:
-        """Locate the directory holding trained model bundles."""
+        """Locate the directory holding trained model bundles.
+
+        When running inside a Flask app context, the app's instance directory
+        is checked FIRST: CWD-relative paths depend on the process working
+        directory and previously split-brained model discovery between
+        <repo>/instance and <repo>/app/instance depending on where the
+        process was started from.
+        """
         env = os.environ.get("IPA_MODEL_DIR")
         if env:
             return env
-        candidates = [
+        candidates: list = []
+        try:
+            from flask import current_app, has_app_context
+            if has_app_context():
+                candidates.append(os.path.join(current_app.instance_path, "ipa_models"))
+                candidates.append(os.path.join(current_app.instance_path, "ipa_model"))
+        except Exception:
+            pass
+        candidates += [
             os.path.join("instance", "ipa_models"),
             os.path.join("instance", "ipa_model"),
             os.path.join("scripts", "ipa_training", "ipa_model"),
@@ -73,7 +88,7 @@ class IPAByT5Service:
         for candidate in candidates:
             if os.path.isdir(candidate):
                 return candidate
-        return os.path.join("instance", "ipa_models")
+        return candidates[0]
 
     @classmethod
     def get_instance(

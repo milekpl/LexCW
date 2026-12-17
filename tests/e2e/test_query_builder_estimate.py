@@ -22,9 +22,8 @@ class TestQueryBuilderEstimate:
         value_input = page.locator(".value-input").first
         value_input.fill("test")
 
-        # Click Validate
+        # Click Validate (the expect() below polls for the result display)
         page.locator("#validate-query-btn").click()
-        page.wait_for_timeout(2000)
 
         # The estimate display should update (not throw an error)
         result_count = page.locator("#result-count")
@@ -39,9 +38,8 @@ class TestQueryBuilderEstimate:
         operator_select.select_option("contains")
         page.locator(".value-input").first.fill("test")
 
-        # Click Preview
+        # Click Preview (the toast expect() below polls up to 5s on its own)
         page.locator("#preview-query-btn").click()
-        page.wait_for_timeout(3000)
 
         # Preview shows a toast alert — look for .validation-alert or .alert
         toast = page.locator(".validation-alert, .alert-info, .alert-success, .alert-danger").first
@@ -81,7 +79,6 @@ class TestWorksetCurationLoads:
         # Navigate directly to the workset's curation page
         page.goto(f"{app_url}/workbench/worksets/{workset_id}/curation")
         page.wait_for_load_state("load")
-        page.wait_for_timeout(2000)
 
         # The page should render — either showing entry, or "Workset is empty"
         # Just verify it's not a 500 error page

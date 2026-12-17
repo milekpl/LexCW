@@ -114,14 +114,26 @@ class IPAAnomalyService:
 
         Resolution order:
           1. ``IPA_MODEL_DIR`` env var (admin-configured, server-side only).
-          2. ``instance/ipa_models`` (the canonical discoverability directory).
-          3. Legacy fallbacks (single-model directory layouts).
+          2. The running app's instance directory (``current_app.instance_path``);
+             CWD-relative paths depend on the process working directory and
+             previously split-brained model discovery between ``<repo>/instance``
+             and ``<repo>/app/instance`` depending on where the process started.
+          3. ``instance/ipa_models`` (legacy CWD-relative discoverability).
+          4. Legacy fallbacks (single-model directory layouts).
         """
         env = os.environ.get("IPA_MODEL_DIR")
         if env:
             return env
 
-        candidates = [
+        candidates: list = []
+        try:
+            from flask import current_app, has_app_context
+            if has_app_context():
+                candidates.append(os.path.join(current_app.instance_path, "ipa_models"))
+                candidates.append(os.path.join(current_app.instance_path, "ipa_model"))
+        except Exception:
+            pass
+        candidates += [
             os.path.join("instance", "ipa_models"),
             os.path.join("instance", "ipa_model"),
             os.path.join("scripts", "ipa_training", "ipa_model"),
@@ -131,7 +143,7 @@ class IPAAnomalyService:
             if os.path.isdir(candidate):
                 return candidate
         # Default even if not yet present: discovery will simply find nothing.
-        return os.path.join("instance", "ipa_models")
+        return candidates[0]
 
     @classmethod
     def get_instance(

@@ -347,6 +347,13 @@ class TestBaseXBackupManager:
         backup_file = os.path.join(self.temp_dir, 'restore_test.lift')
         with open(backup_file, 'w') as f:
             f.write('<lift version="0.13"><entry id="cat"/></lift>')
+        # The restore file is resolved server-side from backup_id (fix 1):
+        # provide the meta sidecar so get_backup_by_id can locate it.
+        import json
+        meta_path = os.path.join(self.temp_dir, 'restore_test.lift.meta.json')
+        with open(meta_path, 'w') as f:
+            json.dump({'id': 'backup_id123', 'db_name': 'test_db',
+                       'file_path': backup_file, 'status': 'completed'}, f)
 
         db_name = 'test_db'
         result = self.backup_manager.restore_database(db_name, 'backup_id123', backup_file)
@@ -374,6 +381,11 @@ class TestBaseXBackupManager:
         backup_file = os.path.join(self.temp_dir, 'restore_test.lift')
         with open(backup_file, 'w') as f:
             f.write('<lift version="0.13"><entry id="cat"/></lift>')
+        import json
+        meta_path = os.path.join(self.temp_dir, 'restore_test.lift.meta.json')
+        with open(meta_path, 'w') as f:
+            json.dump({'id': 'backup_id123', 'db_name': 'test_db',
+                       'file_path': backup_file, 'status': 'completed'}, f)
 
         db_name = 'test_db'
 
@@ -386,6 +398,84 @@ class TestBaseXBackupManager:
             if f'DROP DB {db_name}' in str(c)
         ]
         assert not drop_calls, "Live DB was dropped even though the import failed"
+
+    def test_restore_rejects_unknown_backup_id(self):
+        """Fix 1: an unresolvable backup_id must be rejected before any file access."""
+        from app.utils.exceptions import ValidationError
+        with pytest.raises(ValidationError):
+            self.backup_manager.restore_database(
+                'test_db', 'does_not_exist', '/etc/passwd'
+            )
+
+    def test_restore_rejects_empty_backup_over_nonempty_live_db(self):
+        """Fix 1: a backup with 0 entries must not wipe a non-empty live DB."""
+        backup_file = os.path.join(self.temp_dir, 'empty_backup.lift')
+        with open(backup_file, 'w') as f:
+            f.write('<lift version="0.13"></lift>')
+        import json
+        meta_path = os.path.join(self.temp_dir, 'empty_backup.lift.meta.json')
+        with open(meta_path, 'w') as f:
+            json.dump({'id': 'empty123', 'db_name': 'test_db',
+                       'file_path': backup_file, 'status': 'completed'}, f)
+
+        # Probe returns 0 for the temp DB; live DB reports 5 entries.
+        def query_side_effect(q, *a, **kw):
+            if 'count' in q:
+                return '0' if '_restore_' in q else '5'
+            return 'ok'
+        self.mock_basex_connector.execute_query.side_effect = query_side_effect
+
+        with pytest.raises(DatabaseError, match='contains no'):
+            self.backup_manager.restore_database('test_db', 'empty123')
+
+        # The live DB must not have been dropped.
+        drop_calls = [
+            c for c in self.mock_basex_connector.execute_command.call_args_list
+            if 'DROP DB test_db' in str(c)
+        ]
+        assert not drop_calls, "Live DB was dropped by an empty restore"
+
+    def test_restore_allows_empty_backup_when_live_db_empty(self):
+        """Fix 1: restoring a legitimately empty dictionary is still allowed."""
+        backup_file = os.path.join(self.temp_dir, 'empty_backup2.lift')
+        with open(backup_file, 'w') as f:
+            f.write('<lift version="0.13"></lift>')
+        import json
+        meta_path = os.path.join(self.temp_dir, 'empty_backup2.lift.meta.json')
+        with open(meta_path, 'w') as f:
+            json.dump({'id': 'empty456', 'db_name': 'test_db',
+                       'file_path': backup_file, 'status': 'completed'}, f)
+
+        def query_side_effect(q, *a, **kw):
+            if 'count' in q:
+                return '0'
+            return 'ok'
+        self.mock_basex_connector.execute_query.side_effect = query_side_effect
+
+        result = self.backup_manager.restore_database('test_db', 'empty456')
+        assert result is True
+
+    def test_restore_ignores_mismatched_client_path(self):
+        """Fix 1: client-supplied path is ignored; server-resolved file wins."""
+        backup_file = os.path.join(self.temp_dir, 'real_backup.lift')
+        with open(backup_file, 'w') as f:
+            f.write('<lift version="0.13"><entry id="cat"/></lift>')
+        import json
+        meta_path = os.path.join(self.temp_dir, 'real_backup.lift.meta.json')
+        with open(meta_path, 'w') as f:
+            json.dump({'id': 'real789', 'db_name': 'test_db',
+                       'file_path': backup_file, 'status': 'completed'}, f)
+
+        # Attacker-style path that does NOT match the resolved backup.
+        evil = os.path.join(self.temp_dir, '..', 'evil.lift')
+        result = self.backup_manager.restore_database(
+            'test_db', 'real789', evil
+        )
+        assert result is True
+        # The imported resource must be the real backup file, not the evil one.
+        add_calls = self.mock_basex_connector.add_resource.call_args_list
+        contents = [str(c) for c in add_calls]
+        assert any('cat' in c for c in contents)
 
     def test_restore_rejects_multi_root_backup(self):
         """Old multi-root backup files must be rejected BEFORE anything is dropped."""
@@ -461,3 +551,136 @@ class TestBaseXBackupManager:
 
         assert recovered == []
         assert not self.mock_basex_connector.execute_command.called
+
+    # ------------------------------------------------------------------
+    # Phase 1 (REMEDIATION_PLAN): A6 atomic writes, A7 failed-backup
+    # records, A11 explicit parsed-timestamp ordering.
+    # ------------------------------------------------------------------
+
+    def test_backup_failure_persists_failed_record(self):
+        """A7: a failed backup persists a visible 'failed' meta record."""
+        self.mock_basex_connector.execute_command.side_effect = DatabaseError("Backup failed")
+
+        with pytest.raises(DatabaseError):
+            self.backup_manager.backup_database('test_db', 'full', 'Test backup')
+
+        metas = list(Path(self.temp_dir).glob('*_fail*.lift.meta.json'))
+        assert len(metas) == 1, f"Expected exactly one failed meta record, got {metas}"
+        meta = json.loads(metas[0].read_text(encoding='utf-8'))
+        assert meta['status'] == 'failed'
+        assert meta['missing_file'] is True
+        assert 'Backup failed' in meta['error']
+
+        # A6: no partial/truncated artifact may remain on disk.
+        leftovers = [p.name for p in Path(self.temp_dir).iterdir() if p.name.endswith('.part')]
+        assert leftovers == []
+
+        # The failed attempt shows up in listings (backup health visibility).
+        listed = self.backup_manager.list_backups('test_db')
+        failed_listed = [b for b in listed if b.get('status') == 'failed']
+        assert len(failed_listed) == 1
+        assert failed_listed[0].get('missing_file') is True
+        assert failed_listed[0].get('is_valid') is False
+
+    def test_restore_rejects_failed_backup_record(self):
+        """A7: a status='failed' record can never be restored."""
+        failed_file = os.path.join(self.temp_dir, 'some_backup.lift')
+        meta_path = os.path.join(self.temp_dir, 'some_backup.lift.meta.json')
+        with open(meta_path, 'w', encoding='utf-8') as f:
+            json.dump({'id': 'failed_rec', 'db_name': 'test_db',
+                       'file_path': failed_file, 'status': 'failed'}, f)
+
+        with pytest.raises(ValidationError, match='FAILED'):
+            self.backup_manager.restore_database('test_db', 'failed_rec', None)
+
+    def test_backup_success_leaves_no_part_files(self):
+        """A6: a successful backup leaves no temporary .part file behind."""
+        self.mock_basex_connector.execute_command.return_value = "ok"
+        self.backup_manager.backup_database('test_db', 'full', 'ok')
+        assert not [p for p in Path(self.temp_dir).iterdir() if p.suffix == '.part']
+
+    def test_backup_ts_key_parses_and_orders(self):
+        """A11: parsed-timestamp ordering; missing/unparseable sorts oldest."""
+        key = BaseXBackupManager._backup_ts_key
+        assert key({'timestamp': '2025-01-10T10:00:00'}) == datetime(2025, 1, 10, 10, 0, 0)
+        assert key({'timestamp': None}) == datetime.min
+        assert key({}) == datetime.min
+        assert key({'timestamp': 'not-a-date'}) == datetime.min
+        entries = [
+            {'timestamp': '2025-01-10T10:00:00'},
+            {'timestamp': None},
+            {'timestamp': '2024-06-01T00:00:00'},
+        ]
+        assert sorted(entries, key=key, reverse=True)[0]['timestamp'] == '2025-01-10T10:00:00'
+
+    def test_cleanup_orders_by_parsed_timestamp_not_string(self):
+        """A11: an entry whose timestamp is unparseable is pruned first, even
+        though lexicographic string order would have kept it."""
+        # Entry A: valid ISO timestamp; lexicographically SMALLER.
+        a_lift = os.path.join(self.temp_dir, 'test_db_backup_20250110_100000.lift')
+        with open(a_lift, 'w', encoding='utf-8') as f:
+            f.write('<lift></lift>')
+        with open(a_lift + '.meta.json', 'w', encoding='utf-8') as f:
+            json.dump({'id': 'a', 'db_name': 'test_db', 'file_path': a_lift,
+                       'status': 'completed', 'timestamp': '2025-01-10T10:00:00'}, f)
+
+        # Entry B: INVALID (non-ISO) timestamp that is lexicographically
+        # LARGER than A's ('2025/01/09...' > '2025-01-10...'). Old string
+        # sort would keep B and delete A; parsed sort must do the opposite.
+        b_lift = os.path.join(self.temp_dir, 'test_db_backup_20250109_100000.lift')
+        with open(b_lift, 'w', encoding='utf-8') as f:
+            f.write('<lift></lift>')
+        with open(b_lift + '.meta.json', 'w', encoding='utf-8') as f:
+            json.dump({'id': 'b', 'db_name': 'test_db', 'file_path': b_lift,
+                       'status': 'completed', 'timestamp': '2025/01/09 09:00:00'}, f)
+
+        deleted = self.backup_manager.cleanup_old_backups('test_db', keep_count=1)
+
+        assert deleted == 1
+        assert os.path.exists(a_lift)          # valid timestamp kept
+        assert not os.path.exists(b_lift)      # unparseable timestamp pruned
+
+    def test_cleanup_failed_records_do_not_count_toward_keep(self):
+        """A7+A11: failed health records neither consume keep_count nor get
+        pruned while recent."""
+        for i in range(6):
+            ts = f'2025010{i + 1}_100000'
+            lift = os.path.join(self.temp_dir, f'test_db_backup_{ts}.lift')
+            with open(lift, 'w', encoding='utf-8') as f:
+                f.write('<lift></lift>')
+
+        for i, (ts, day) in enumerate([('20250108_100000', 8), ('20250109_100000', 9)]):
+            fail_id = f'test_db_backup_{ts}_fail{100 + i}'
+            meta = {'id': fail_id, 'db_name': 'test_db',
+                    'file_path': os.path.join(self.temp_dir, f'test_db_backup_{ts}.lift'),
+                    'status': 'failed', 'missing_file': True,
+                    'timestamp': f'2025-01-{day:02d}T10:00:00'}
+            with open(os.path.join(self.temp_dir, f'{fail_id}.lift.meta.json'), 'w',
+                      encoding='utf-8') as f:
+                json.dump(meta, f)
+
+        deleted = self.backup_manager.cleanup_old_backups('test_db', keep_count=5)
+
+        assert deleted == 1  # only the oldest COMPLETED backup was deleted
+        remaining = self.backup_manager.list_backups('test_db')
+        assert len([b for b in remaining if b.get('status') == 'failed']) == 2
+        assert len(remaining) == 7  # 5 kept completed + 2 failed records
+
+    # ------------------------------------------------------------------
+    # Phase 2 (REMEDIATION_PLAN): A14 path confinement for validate/info.
+    # ------------------------------------------------------------------
+
+    def test_validate_backup_rejects_path_outside_backup_directory(self):
+        """A14: absolute and traversal paths outside the backup directory
+        are rejected before any file access (no existence oracle)."""
+        with pytest.raises(ValidationError, match='outside the backup directory'):
+            self.backup_manager.validate_backup('/etc/passwd')
+
+        traversal = os.path.join(self.temp_dir, '..', '..', 'etc', 'passwd')
+        with pytest.raises(ValidationError, match='outside the backup directory'):
+            self.backup_manager.validate_backup(traversal)
+
+    def test_get_backup_info_rejects_path_outside_backup_directory(self):
+        """A14: get_backup_info applies the same confinement."""
+        with pytest.raises(ValidationError, match='outside the backup directory'):
+            self.backup_manager.get_backup_info('/etc/shadow')

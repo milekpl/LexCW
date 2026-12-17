@@ -118,3 +118,7 @@ ipa_report_ate_expected.txt
 ipa_report_ate_suspect.txt
 ipa_report_foreign_chars.txt
 ipa_report_unk_entries.txt
+
+# cleanup 2026-12-17: untracked agent-tool config + local scratch dir
+reasonix.toml
+scratch/

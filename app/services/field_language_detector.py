@@ -8,7 +8,7 @@ to enable automatic dictionary selection.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from app.models.project_settings import ProjectSettings
 

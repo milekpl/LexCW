@@ -361,10 +361,15 @@ class BaseXBackupManager:
                         raise DatabaseError("EXPORT produced no files")
 
                     filepath.parent.mkdir(parents=True, exist_ok=True)
-                    filepath.write_text(
+                    # A6: atomic write — build the file at *.part and only move
+                    # it into place once complete, so a crash mid-write can
+                    # never leave a truncated "backup" at the final path.
+                    part_path = filepath.with_name(filepath.name + '.part')
+                    part_path.write_text(
                         '<lift version="0.13">' + "".join(pieces) + "</lift>",
                         encoding="utf-8",
                     )
+                    os.replace(part_path, filepath)
                     file_found = True
                     self.logger.info(
                         f"Backup created via export (reassembled): {filepath}"
@@ -376,10 +381,14 @@ class BaseXBackupManager:
                     raise DatabaseError(f"Backup file was not created at {filepath}")
             else:
                 # Content was retrieved successfully via query
-                # Write the content to our backup file
+                # A6: atomic write via *.part + os.replace (see export path).
                 filepath.parent.mkdir(parents=True, exist_ok=True)
-                with open(filepath, 'w', encoding='utf-8') as f:
+                part_path = filepath.with_name(filepath.name + '.part')
+                with open(part_path, 'w', encoding='utf-8') as f:
                     f.write(db_content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(part_path, filepath)
 
                 self.logger.info(f"Backup created successfully using query approach: {filepath}")
                 file_found = True
@@ -436,9 +445,22 @@ class BaseXBackupManager:
         except Exception as e:
             error_msg = f"Failed to backup database '{db_name}': {str(e)}"
             self.logger.error(error_msg)
-            
-            # Create backup record with failed status
-            backup = Backup(
+
+            # A6: remove any partial file so a truncated backup can never be
+            # picked up by list_backups / restore.
+            try:
+                part_path = filepath.with_name(filepath.name + '.part')
+                if part_path.exists():
+                    part_path.unlink()
+            except OSError:
+                pass
+
+            # A7: persist the failed attempt as a meta sidecar (status='failed')
+            # so backup health is visible in listings instead of the record
+            # dying silently (this Backup object used to be discarded).
+            # Collision-safe name: a completed record from the same second is
+            # never overwritten.
+            failed_backup = Backup(
                 db_name=db_name,
                 type_=backup_type,
                 file_path=str(filepath),
@@ -446,25 +468,108 @@ class BaseXBackupManager:
                 description=description,
                 status='failed'
             )
-            
+            try:
+                fail_id = (
+                    f"{db_name}_{timestamp.strftime('%Y%m%d_%H%M%S')}"
+                    f"_fail{uuid.uuid4().hex[:6]}"
+                )
+                meta_path = self.backup_directory / f"{fail_id}.lift.meta.json"
+                meta_data = failed_backup.to_dict()
+                meta_data['id'] = fail_id
+                meta_data['status'] = 'failed'
+                meta_data['error'] = str(e)
+                meta_data['missing_file'] = True
+                with open(meta_path, 'w', encoding='utf-8') as f:
+                    json.dump(meta_data, f, ensure_ascii=False, indent=2)
+            except Exception as meta_e:
+                self.logger.warning(
+                    f"Failed to persist failed-backup record for '{db_name}': {meta_e}"
+                )
+
             raise DatabaseError(error_msg) from e
 
-    def restore_database(self, db_name: str, backup_id: str, backup_file_path: str) -> bool:
+    def restore_database(
+        self,
+        db_name: str,
+        backup_id: str,
+        backup_file_path: Optional[str] = None,
+        safety_backup: bool = True,
+    ) -> bool:
         """
         Restore a database from a backup file, including supplementary artifacts.
+
+        The backup file is resolved server-side from ``backup_id`` (meta sidecar
+        or filename convention) and must live inside the configured backup
+        directory. A client-supplied ``backup_file_path`` is only compared
+        against the resolved path for warning purposes and is never used to
+        import a file (arbitrary-file import risk).
 
         Args:
             db_name: Name of the database to restore
             backup_id: ID of the backup record
-            backup_file_path: Path to the backup file to restore from
+            backup_file_path: Optional client-supplied path; ignored unless it
+                matches the server-resolved backup file (mismatch is logged).
+            safety_backup: Create a synchronous pre-restore backup of the live
+                database before the swap (recommended; aborts the restore if
+                it fails).
 
         Returns:
             True if restore was successful, False otherwise
+
+        Known limitations (REMEDIATION_PLAN A10):
+            - Project settings are restored only from the FIRST project entry
+              of the settings sidecar; multi-project settings are not fully
+              restored.
+            - Display profiles are intentionally not written back (the sidecar
+              format is incompatible with CSSMappingService storage); they
+              remain inside the backup artifact and the display_profiles DB
+              table.
+            - Media restore merges into instance/uploads WITHOUT pruning:
+              files deleted after the backup was taken are not removed.
         """
-        backup_path = Path(backup_file_path)
+        self._validate_db_name(db_name)
+
+        # ---- Resolve the backup file server-side from backup_id only ----
+        # Never trust a client-supplied path: it would allow importing any
+        # readable file (or directory) into the database.
+        try:
+            meta = self.get_backup_by_id(backup_id)
+        except ValidationError:
+            raise ValidationError(f"Unknown backup ID: {backup_id}")
+        # A7: failed attempts are recorded for health visibility only and can
+        # never be restored.
+        if (meta or {}).get('status') == 'failed':
+            raise ValidationError(
+                f"Backup '{backup_id}' is recorded as FAILED and cannot be restored"
+            )
+        resolved_raw = (meta or {}).get('file_path')
+        if not resolved_raw:
+            raise ValidationError(
+                f"Backup record for ID '{backup_id}' does not reference a file"
+            )
+        backup_dir_resolved = self.backup_directory.resolve()
+        backup_path = Path(resolved_raw).resolve()
+        try:
+            backup_path.relative_to(backup_dir_resolved)
+        except ValueError:
+            raise ValidationError(
+                f"Backup file is outside the configured backup directory "
+                f"({backup_dir_resolved}): {backup_path}"
+            )
+        if backup_file_path:
+            supplied = Path(backup_file_path)
+            try:
+                if supplied.resolve() != backup_path:
+                    self.logger.warning(
+                        "Ignoring client-supplied backup_file_path '%s'; it does "
+                        "not match the server-resolved backup file '%s' for "
+                        "backup_id '%s'",
+                        backup_file_path, backup_path, backup_id,
+                    )
+            except OSError:
+                pass
         if not backup_path.exists():
             raise ValidationError(f"Backup file does not exist: {backup_path}")
-        self._validate_db_name(db_name)
 
         # Check for invalid validation rules before doing anything
         vr_path = backup_path.with_name(backup_path.name + '.validation_rules.json')
@@ -527,6 +632,63 @@ class BaseXBackupManager:
                 raise DatabaseError(
                     f"Restored database is empty or unqueryable: {temp_db}"
                 )
+
+            # Determine the live database's entry count (None if absent or
+            # unparseable — e.g. mocked connectors in unit tests).
+            def _parse_count(raw):
+                try:
+                    return int(str(raw).strip())
+                except (TypeError, ValueError):
+                    return None
+
+            live_count: Optional[int] = None
+            try:
+                live_probe = self.basex_connector.execute_query(
+                    f"xquery count(collection('{db_name}')//entry)"
+                )
+                if live_probe is not None and str(live_probe).strip() != '':
+                    live_count = _parse_count(live_probe)
+            except Exception as le:
+                self.logger.debug(f"Live DB '{db_name}' count probe failed: {le}")
+
+            # 3b. An empty backup must never wipe a non-empty live database.
+            #     Restoring a legitimately empty dictionary is still allowed
+            #     when the live DB is absent or also empty. Only an explicitly
+            #     confirmed count of 0 triggers the refusal.
+            probe_count = _parse_count(probe)
+            if probe_count == 0 and live_count:
+                raise DatabaseError(
+                    f"Refusing to restore backup '{backup_id}': it contains no "
+                    f"entries, and would destroy the {live_count} entries in "
+                    f"the live database '{db_name}'. If an empty restore is "
+                    f"intended, back up the live database first."
+                )
+            if probe_count is None:
+                self.logger.warning(
+                    "Could not parse entry count from restore probe result "
+                    "(%r); skipping the empty-restore safety check.", probe,
+                )
+
+            # 3c. Pre-restore safety backup of the live database (synchronous).
+            #     If it fails, abort before anything is dropped.
+            if safety_backup and live_count:
+                try:
+                    safety = self.backup_database(
+                        db_name,
+                        backup_type='manual',
+                        description=(
+                            f"pre-restore safety backup (backup_id={backup_id})"
+                        ),
+                    )
+                    self.logger.info(
+                        f"Created pre-restore safety backup: {safety.file_path}"
+                    )
+                except Exception as sb_err:
+                    raise DatabaseError(
+                        f"Refusing to restore: pre-restore safety backup of "
+                        f"'{db_name}' failed ({sb_err}). The live database was "
+                        f"NOT touched."
+                    ) from sb_err
 
             # 4. Swap: drop the live DB, then rename the validated temp DB into place.
             preserve_temp = False
@@ -610,8 +772,7 @@ class BaseXBackupManager:
             # 3. Validation Rules
             if vr_path.exists():
                 try:
-                    shutil.copy2(vr_path, instance_path / 'validation_rules.json')
-                    self.logger.info("Restored validation rules from backup")
+                    self._restore_validation_rules(vr_path, instance_path)
                 except Exception as vre:
                     self.logger.warning(f"Failed to restore validation rules: {vre}")
 
@@ -637,6 +798,31 @@ class BaseXBackupManager:
                 raise
             raise DatabaseError(error_msg) from e
 
+    def _confine_backup_path(self, backup_file_path: str) -> Path:
+        """
+        SECURITY: Ensure a user-supplied backup path cannot escape the
+        configured backup directory (path-traversal / symlink oracle).
+
+        Args:
+            backup_file_path: Candidate path from an API request or record.
+
+        Returns:
+            The resolved, confined path.
+
+        Raises:
+            ValidationError: If the resolved path lies outside backup_directory.
+        """
+        backup_path = Path(backup_file_path)
+        try:
+            resolved = backup_path.resolve()
+            root = self.backup_directory.resolve()
+            resolved.relative_to(root)
+        except (ValueError, OSError):
+            raise ValidationError(
+                f"Backup path is outside the backup directory: {backup_file_path}"
+            )
+        return resolved
+
     def validate_backup(self, backup_file_path: str) -> Dict[str, Any]:
         """
         Validate the integrity of a backup file.
@@ -647,7 +833,7 @@ class BaseXBackupManager:
         Returns:
             Dictionary containing validation results
         """
-        backup_path = Path(backup_file_path)
+        backup_path = self._confine_backup_path(backup_file_path)
         if not backup_path.exists():
             raise ValidationError(f"Backup file does not exist: {backup_path}")
 
@@ -701,7 +887,7 @@ class BaseXBackupManager:
         Returns:
             Dictionary containing backup information
         """
-        backup_path = Path(backup_file_path)
+        backup_path = self._confine_backup_path(backup_file_path)
         if not backup_path.exists():
             raise ValidationError(f"Backup file does not exist: {backup_path}")
 
@@ -760,6 +946,39 @@ class BaseXBackupManager:
                         file_path = self.backup_directory / filename
 
                     if not file_path.exists():
+                        # A7: failed backups keep a meta sidecar without a
+                        # .lift file. Surface them (flagged) so backup health
+                        # is visible; any other file-less meta is skipped.
+                        if meta.get('status') == 'failed':
+                            meta['file_path'] = str(file_path)
+                            meta['filename'] = file_path.name
+                            meta['file_size'] = 0
+                            meta['is_valid'] = False
+                            meta['missing_file'] = True
+                            if not meta.get('id'):
+                                meta['id'] = file_path.name
+                                if meta['id'].endswith('.lift'):
+                                    meta['id'] = meta['id'][:-len('.lift')]
+                            if not meta.get('timestamp'):
+                                ts_iso = None
+                                if '_backup_' in file_path.name:
+                                    ts_part = file_path.name.split('_backup_')[-1]
+                                    ts_part = ts_part.replace('.lift', '')
+                                    try:
+                                        ts_iso = datetime.strptime(
+                                            ts_part, "%Y%m%d_%H%M%S"
+                                        ).isoformat()
+                                    except ValueError:
+                                        ts_iso = None
+                                meta['timestamp'] = ts_iso or datetime.fromtimestamp(
+                                    meta_file.stat().st_mtime
+                                ).isoformat()
+                            if not meta.get('display_name'):
+                                meta['display_name'] = (
+                                    meta.get('description') or file_path.name
+                                )
+                            backups.append(meta)
+                            found_ids.add(meta.get('id'))
                         continue
 
                     # Normalize canonical path to avoid duplicates
@@ -837,8 +1056,13 @@ class BaseXBackupManager:
                                     meta['timestamp'] = timestamp_str
 
                                 if 'is_valid' not in meta:
-                                    validation = self.validate_backup(str(file_path))
-                                    meta['is_valid'] = validation['is_valid']
+                                    try:
+                                        validation = self.validate_backup(str(file_path))
+                                        meta['is_valid'] = validation['is_valid']
+                                    except ValidationError:
+                                        # Missing/unreadable/out-of-dir file must not
+                                        # crash the whole listing; mark it invalid.
+                                        meta['is_valid'] = False
 
                                 if 'display_name' not in meta or not meta['display_name']:
                                     if meta.get('description') and str(meta['description']).strip():
@@ -897,8 +1121,13 @@ class BaseXBackupManager:
 
                     # Add is_valid flag
                     if 'is_valid' not in meta:
-                        validation = self.validate_backup(str(file_path))
-                        meta['is_valid'] = validation['is_valid']
+                        try:
+                            validation = self.validate_backup(str(file_path))
+                            meta['is_valid'] = validation['is_valid']
+                        except ValidationError:
+                            # Missing/unreadable/out-of-dir file must not crash
+                            # the whole listing; mark it invalid.
+                            meta['is_valid'] = False
 
                     # Ensure display_name is set (similar to Backup.to_dict() logic)
                     if 'display_name' not in meta or not meta['display_name']:
@@ -912,7 +1141,14 @@ class BaseXBackupManager:
                     backups.append(meta)
                     found_ids.add(meta.get('id'))
                     found_paths.add(canonical)
-            except Exception:
+            except Exception as meta_err:
+                # B2 (data-loss review): a corrupt/unreadable .meta.json must not
+                # silently drop its backup from the listing. Log it (with the
+                # filename) so the file can be noticed and recovered; the
+                # associated .lift may still be surfaced by the Phase 2 scan.
+                self.logger.warning(
+                    "Skipping unreadable backup metadata %s: %s", meta_file, meta_err
+                )
                 continue
 
         # Phase 2: Scan for .lift files not covered by meta
@@ -979,28 +1215,64 @@ class BaseXBackupManager:
             found_ids.add(backup_id)
             found_paths.add(canonical)
 
-        # Sort by timestamp, newest first
-        backups.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
+        # A11: sort by PARSED timestamp (newest first). Lexicographic string
+        # sort is wrong for mixed timestamp formats, and cleanup_old_backups
+        # must never depend on scan order.
+        backups.sort(key=self._backup_ts_key, reverse=True)
         return backups
+
+    @staticmethod
+    def _backup_ts_key(entry: Dict[str, Any]) -> datetime:
+        """Parse a backup entry's timestamp for explicit ordering (A11).
+
+        Missing/unparseable timestamps sort as ``datetime.min`` (oldest), so
+        such entries are pruned first and never kept by accident.
+        """
+        ts = entry.get('timestamp')
+        if ts:
+            try:
+                return datetime.fromisoformat(str(ts))
+            except (TypeError, ValueError):
+                pass
+        return datetime.min
 
     def cleanup_old_backups(self, db_name: str, keep_count: int = 10) -> int:
         """
         Remove old backups, keeping only the most recent ones.
 
+        A11: entries are ordered by PARSED timestamp — never by list_backups
+        scan order. A7 health records (status='failed') do not count toward
+        keep_count; only failed records older than the deletion cutoff are
+        pruned so recent failures stay visible.
+
         Args:
             db_name: Name of the database
-            keep_count: Number of recent backups to keep
+            keep_count: Number of recent restorable backups to keep
 
         Returns:
             Number of backups deleted
         """
         all_backups = self.list_backups(db_name)
+        all_backups.sort(key=self._backup_ts_key, reverse=True)
 
-        if len(all_backups) <= keep_count:
+        restorable = [b for b in all_backups if b.get('status') != 'failed']
+        failed_records = [b for b in all_backups if b.get('status') == 'failed']
+
+        if len(restorable) <= keep_count:
             return 0  # Nothing to delete
 
-        # Keep the most recent backups and delete the rest
-        backups_to_delete = all_backups[keep_count:]
+        # Keep the most recent restorable backups and delete the rest
+        backups_to_delete = list(restorable[keep_count:])
+
+        # Prune old failed-attempt records (older than the oldest deletion)
+        if failed_records:
+            cutoff = self._backup_ts_key(backups_to_delete[-1])
+            if cutoff > datetime.min:
+                backups_to_delete.extend(
+                    b for b in failed_records
+                    if self._backup_ts_key(b) < cutoff
+                )
+
         deleted_count = 0
 
         for backup in backups_to_delete:
@@ -1271,46 +1543,115 @@ class BaseXBackupManager:
         )
         self.logger.info("Created comprehensive default display profile for backup")
 
-    def _write_validation_rules_sidecar(self, lift_path: Path) -> None:
-        """Write validation rules sidecar with real validation rules."""
-        rules_path = Path(str(lift_path) + '.validation_rules.json')
-        
-        # Try to get real validation rules from the main validation_rules.json file
-        try:
-            # Try app root first
-            app_root = Path(__file__).parent.parent
-            validation_file = app_root / 'validation_rules.json'
-            
-            if validation_file.exists():
-                content = validation_file.read_text(encoding='utf-8')
-                # Validate it's not empty stub data
-                try:
-                    data = json.loads(content)
-                    if data and data.get('rules') and len(data['rules']) > 0:
-                        rules_path.write_text(content, encoding='utf-8')
-                        self.logger.info(f"Used real validation rules with {len(data['rules'])} rules")
-                        return
-                except json.JSONDecodeError:
-                    pass
-        except Exception as e:
-            self.logger.warning(f"Failed to load validation rules from app root: {e}")
-        
-        # Try instance path
+    def _restore_validation_rules(self, vr_path: Path, instance_path: Path) -> None:
+        """Place restored validation rules where the application actually reads them.
+
+        ValidationEngine._load_rules resolves relative rule files against the
+        repo root and prefers validation_rules_v2.json; it never consults the
+        instance directory. The previous behaviour (copy only to
+        instance/validation_rules.json) therefore left the restored rules
+        unused -- a silent restore no-op. We now:
+          1. validate the sidecar content before touching anything,
+          2. keep a timestamped .bak of the live canonical file,
+          3. write the canonical repo-root file (v2 when present, else v1),
+             unless running under TESTING (tests must not clobber the repo),
+          4. always refresh the instance copy (legacy location / audit trail),
+          5. invalidate the rule caches so a running server picks the
+             restored rules up without a restart.
+        """
+        content = vr_path.read_text(encoding='utf-8')
+        data = json.loads(content)
+        if not (data and data.get('rules')):
+            raise ValidationError(
+                f"Validation rules sidecar '{vr_path.name}' contains no rules"
+            )
+
+        repo_root = Path(__file__).parent.parent.parent
+        canonical = repo_root / 'validation_rules_v2.json'
+        if not canonical.exists():
+            canonical = repo_root / 'validation_rules.json'
+
+        # Always refresh the instance copy (legacy location / audit trail).
+        shutil.copy2(vr_path, instance_path / 'validation_rules.json')
+
         try:
             from flask import current_app
-            instance_candidate = Path(current_app.instance_path) / 'validation_rules.json'
-            if instance_candidate.exists() and instance_candidate.is_file():
-                content = instance_candidate.read_text(encoding='utf-8')
-                try:
-                    data = json.loads(content)
-                    if data and data.get('rules') and len(data['rules']) > 0:
-                        rules_path.write_text(content, encoding='utf-8')
-                        self.logger.info("Used validation rules from instance path")
-                        return
-                except json.JSONDecodeError:
-                    pass
-        except Exception as e:
-            self.logger.warning(f"Failed to load validation rules from instance: {e}")
+            testing = bool(current_app.config.get('TESTING'))
+        except RuntimeError:
+            testing = False
+
+        if not testing:
+            if canonical.exists():
+                stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+                bak = canonical.with_name(f"{canonical.name}.pre-restore-{stamp}.bak")
+                shutil.copy2(canonical, bak)
+                self.logger.info(f"Previous validation rules saved to {bak}")
+            shutil.copy2(vr_path, canonical)
+            self.logger.info(f"Restored validation rules to {canonical}")
+            # Invalidate caches so the restored rules become live immediately.
+            try:
+                from app.services.validation_engine import ValidationEngine
+                with ValidationEngine._rules_lock:
+                    ValidationEngine._rules_cache = {}
+                    ValidationEngine._custom_functions_cache = {}
+                    ValidationEngine._rules_file_loaded = None
+            except Exception as ce:
+                self.logger.warning(f"Failed to invalidate validation rule caches: {ce}")
+            try:
+                import app.services.validation_rules_service as vrs_module
+                if vrs_module._validation_rules_service is not None:
+                    vrs_module._validation_rules_service._default_rules_cache = None
+            except Exception as ce:
+                self.logger.warning(f"Failed to invalidate rules-service cache: {ce}")
+        else:
+            self.logger.info(
+                "TESTING mode: validation rules restored to the instance copy "
+                "only (canonical repo-root file not modified)"
+            )
+
+    def _write_validation_rules_sidecar(self, lift_path: Path) -> None:
+        """Write validation rules sidecar with real validation rules.
+
+        Source resolution mirrors ValidationEngine._load_rules: the repo-root
+        validation_rules_v2.json is preferred, then validation_rules.json,
+        then the instance path, before falling back to the minimal built-in
+        rules. Previously this looked for app/validation_rules.json -- a file
+        that never exists there -- so every backup silently captured the
+        fabricated minimal rules instead of the live rule set.
+        """
+        rules_path = Path(str(lift_path) + '.validation_rules.json')
+
+        repo_root = Path(__file__).parent.parent.parent
+        candidates: List[Path] = [
+            repo_root / 'validation_rules_v2.json',
+            repo_root / 'validation_rules.json',
+        ]
+        try:
+            from flask import current_app
+            candidates.append(Path(current_app.instance_path) / 'validation_rules.json')
+        except Exception:
+            pass  # outside app context: instance path unavailable
+
+        for validation_file in candidates:
+            if not validation_file.exists():
+                continue
+            try:
+                content = validation_file.read_text(encoding='utf-8')
+                # Validate it's not empty stub data
+                data = json.loads(content)
+                if data and data.get('rules') and len(data['rules']) > 0:
+                    rules_path.write_text(content, encoding='utf-8')
+                    self.logger.info(
+                        f"Used validation rules from {validation_file} "
+                        f"({len(data['rules'])} rules)"
+                    )
+                    return
+            except json.JSONDecodeError:
+                continue
+            except Exception as e:
+                self.logger.warning(
+                    f"Failed to load validation rules from {validation_file}: {e}"
+                )
 
         # Create minimal but functional validation rules
         minimal_rules = {

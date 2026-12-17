@@ -13,7 +13,7 @@ import re
 import random
 import tempfile
 import time
-from typing import Callable, Dict, List, Any, Optional, Tuple, Union, Set
+from typing import Callable, Dict, List, Any, Optional, Tuple, Union, Set, TYPE_CHECKING
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from tenacity import (
@@ -41,6 +41,9 @@ from app.utils.exceptions import (
 from app.utils.constants import DB_NAME_NOT_CONFIGURED
 from app.utils.data_copier import DataCopier
 from app.utils.db_utils import safe_commit, escape_xquery_string
+
+if TYPE_CHECKING:
+    from app.services.operation_history_service import OperationHistoryService
 
 
 def _xml_attr(value) -> str:
@@ -4588,6 +4591,11 @@ class DictionaryService:
             raise ValueError("Mode must be 'replace' or 'merge'")
             
         if mode == "replace":
+            # A5: service-layer safety backup — protects direct callers
+            # (CLI, background jobs, other services) that bypass the route
+            # layer's _pre_destructive_backup. A FAILED backup aborts the
+            # import; the database is never dropped without one.
+            self._safety_backup_for_replace("pre-replace-import safety backup")
             count = self._import_lift_replace(lift_path, ranges_path=ranges_path)
         else:
             count = self._import_lift_merge(lift_path)
@@ -4599,6 +4607,88 @@ class DictionaryService:
             logger.warning("Could not emit import_complete event: %s", e)
 
         return count
+
+    def _safety_backup_for_replace(self, description: str):
+        """
+        A5: create a safety backup before any destructive replace operation.
+
+        Unlike the route-layer _pre_destructive_backup, this runs at the
+        service layer, so direct callers (CLI, background jobs, other
+        services) are protected too. A failed backup is fatal: the caller
+        must not proceed with a destructive operation that cannot be undone.
+
+        Returns:
+            The backup file path, or None when no database exists yet
+            (nothing to back up — a subsequent drop will fail normally).
+
+        Raises:
+            DatabaseError: if the backup manager cannot be constructed or
+                the backup fails. The database is NOT modified in that case.
+        """
+        db_name = self.db_connector.database
+        if not db_name:
+            self.logger.warning(
+                "No database configured; skipping replace-import safety backup"
+            )
+            return None
+
+        # If the database does not exist there is nothing to back up.
+        # Probe FIRST so we never construct a backup manager for a DB that
+        # is absent (and a manager error cannot mask this cheap check).
+        try:
+            self.db_connector.execute_command(f"OPEN {db_name}")
+        except Exception as e:
+            self.logger.warning(
+                "Safety backup: database %s not open (%s); assuming absent and skipping backup",
+                db_name, e,
+            )
+            return None
+
+        # The database exists — now resolve a backup manager. Prefer the
+        # injector singleton inside an app context; otherwise build one
+        # directly from this connector (CLI/background jobs). Inline import
+        # avoids a circular dependency at module level.
+        from app.services.basex_backup_manager import BaseXBackupManager
+        manager = None
+        try:
+            from flask import has_app_context, current_app
+            if has_app_context():
+                manager = current_app.injector.get(BaseXBackupManager)
+        except Exception as e:
+            self.logger.debug("Could not resolve backup manager from injector: %s", e)
+
+        if manager is None:
+            try:
+                manager = BaseXBackupManager(self.db_connector)
+            except Exception as e:
+                raise DatabaseError(
+                    f"Aborting replace import: cannot construct backup manager: {e}"
+                ) from e
+
+        try:
+            backup = manager.backup_database(
+                db_name, backup_type="manual", description=description
+            )
+        except Exception as e:
+            raise DatabaseError(
+                f"Aborting replace import: safety backup FAILED ({e}); "
+                "database was NOT modified"
+            ) from e
+
+        if isinstance(backup, dict):
+            backup_path = backup.get("file_path")
+        else:
+            # backup_database returns a Backup object (or None on failure).
+            backup_path = getattr(backup, "file_path", None)
+            if backup_path is None and backup is None:
+                raise DatabaseError(
+                    "Aborting replace import: safety backup returned no result; "
+                    "database was NOT modified"
+                )
+        self.logger.info(
+            "Replace-import safety backup created: %s", backup_path or backup
+        )
+        return backup_path
 
     def _import_lift_with_ranges(self, lift_path: str, mode: str, ranges_path: Optional[str] = None, project_id: Optional[int] = None) -> int:
         """
@@ -4947,15 +5037,47 @@ class DictionaryService:
                     sources = self._get_ranges_source_documents(self.db_connector, db_name, self._detect_namespace_usage())
                     ranges_filename = sources[0] if sources else 'ranges.lift-ranges'
 
-                    # If ranges file does not appear to exist or is different, add/replace it
+                    # A1: an export must not mutate the live DB when nothing
+                    # changed, and any replacement must be recoverable: the
+                    # old code deleted the ranges document and re-added it in
+                    # two steps — a crash in between lost the ranges. Now we
+                    # (1) skip the mutation when the content is unchanged,
+                    # (2) refuse to delete what we cannot snapshot, and
+                    # (3) restore a snapshot if the re-add fails.
                     if not self._verify_ranges_file(self.db_connector, db_name, ranges_filename):
                         self.db_connector.execute_command(f'ADD TO {ranges_filename} "{temp_ranges_path}"')
                     else:
-                        # Replace existing ranges contents
-                        self.db_connector.execute_update(f"""
-                            delete node collection('{db_name}')//lift-ranges
-                        """)
-                        self.db_connector.execute_command(f'ADD TO {ranges_filename} "{temp_ranges_path}"')
+                        with open(temp_ranges_path, 'r', encoding='utf-8') as f:
+                            new_ranges_content = f.read()
+
+                        snapshot_content = None
+                        try:
+                            snapshot_content = self.db_connector.execute_query(f"doc('{ranges_filename}')")
+                        except Exception as snap_e:
+                            self.logger.warning("Could not snapshot current ranges document: %s", snap_e)
+
+                        if snapshot_content is None:
+                            # Never delete what cannot be snapshotted/restored.
+                            self.logger.warning(
+                                "Skipping ranges replacement during export (read-only): "
+                                "snapshot of %s unavailable", ranges_filename,
+                            )
+                        elif self._ranges_content_equal(snapshot_content, new_ranges_content):
+                            self.logger.debug("Ranges document unchanged; export stays read-only")
+                        else:
+                            # Replace existing ranges contents, with rollback safety.
+                            self.db_connector.execute_update(f"""
+                                delete node collection('{db_name}')//lift-ranges
+                            """)
+                            try:
+                                self.db_connector.execute_command(f'ADD TO {ranges_filename} "{temp_ranges_path}"')
+                            except Exception as add_e:
+                                self.logger.error(
+                                    "ADD failed after ranges delete; attempting snapshot restore: %s",
+                                    add_e,
+                                )
+                                self._restore_ranges_snapshot(db_name, ranges_filename, snapshot_content)
+                                raise
 
                 finally:
                     if os.path.exists(temp_ranges_path):
@@ -4977,6 +5099,74 @@ class DictionaryService:
                 "Error exporting to LIFT format: %s", str(e), exc_info=True
             )
             raise ExportError(f"Failed to export to LIFT format: {str(e)}") from e
+
+    @staticmethod
+    def _canonicalize_ranges_xml(content: Optional[str]) -> Optional[str]:
+        """
+        Canonicalize a ranges document for semantic comparison (A1).
+
+        Strips insignificant whitespace and sorts attributes so two
+        serializations of the same range set compare equal. Returns None
+        when the content cannot be parsed — callers must then treat the
+        documents as different (conservative).
+        """
+        if content is None:
+            return None
+        try:
+            root = ET.fromstring(content)
+        except ET.ParseError:
+            return None
+
+        def canon(elem: ET.Element):
+            attrs = tuple(sorted(elem.attrib.items()))
+            text = (elem.text or '').strip()
+            children = tuple(canon(child) for child in elem)
+            return (elem.tag, attrs, text, children)
+
+        return repr(canon(root))
+
+    def _ranges_content_equal(self, current: str, generated: str) -> bool:
+        """A1: semantic equality check for two ranges documents."""
+        canon_current = self._canonicalize_ranges_xml(current)
+        canon_generated = self._canonicalize_ranges_xml(generated)
+        if canon_current is None or canon_generated is None:
+            return False  # unparseable → conservative: treat as different
+        return canon_current == canon_generated
+
+    def _restore_ranges_snapshot(self, db_name: str, ranges_filename: str,
+                                 snapshot_content: Optional[str]) -> bool:
+        """
+        A1 rollback: re-add a snapshot of the ranges document after a failed
+        delete/replace cycle, so an interrupted export cannot leave the
+        database without its ranges document.
+
+        Returns:
+            True when the snapshot was restored successfully.
+        """
+        if not snapshot_content:
+            self.logger.error(
+                "No ranges snapshot available for %s; ranges document may be missing", db_name
+            )
+            return False
+        restore_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode='w', suffix='.lift-ranges', delete=False, encoding='utf-8'
+            ) as f:
+                f.write(snapshot_content)
+                restore_path = f.name
+            self.db_connector.execute_command(f'ADD TO {ranges_filename} "{restore_path}"')
+            self.logger.info("Restored ranges document from snapshot after failed replace")
+            return True
+        except Exception as restore_e:
+            self.logger.error("RANGES RESTORE FAILED for %s: %s", db_name, restore_e)
+            return False
+        finally:
+            if restore_path and os.path.exists(restore_path):
+                try:
+                    os.unlink(restore_path)
+                except OSError:
+                    pass
 
     def _convert_to_dual_file_format(self, lift_xml: str) -> str:
         """

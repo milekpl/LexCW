@@ -26,6 +26,7 @@ from app.services.sfm_parser import (
     ParsedSense,
     ParsedExample,
     ParsedPronunciation,
+    ParsedVariant,
 )
 from app.services.csv_parser import CSVData
 from app.services.dictionary_service import DictionaryService

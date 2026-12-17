@@ -7,7 +7,7 @@ from flask import Blueprint, render_template, request, flash, redirect, url_for,
 from flasgger import swag_from
 
 from app.forms.settings_form import SettingsForm
-from app.utils.auth_decorators import login_required
+from app.utils.auth_decorators import login_required, admin_required
 from app.config_manager import ConfigManager
 from app.services.dictionary_service import DictionaryService
 from app.models.project_settings import ProjectSettings
@@ -16,6 +16,67 @@ from app.api.word_sketch_api import get_ws_client
 
 settings_bp = Blueprint('settings', __name__, url_prefix='/settings')
 logger = logging.getLogger(__name__)
+
+
+def _pre_destructive_backup(db_name: str | None, description: str) -> Dict[str, Any]:
+    """Create a synchronous safety backup before a destructive operation.
+
+    Returns a dict with keys:
+      skipped   - True when no backup was attempted (no db name / DB absent)
+      file_path - path of the created backup, or None
+      error     - error message when the backup FAILED (caller must abort;
+                  a failed backup must never precede data destruction)
+    """
+    result: Dict[str, Any] = {'skipped': True, 'file_path': None, 'error': None}
+    if not db_name:
+        return result
+    try:
+        from app.services.basex_backup_manager import BaseXBackupManager
+
+        dict_svc = getattr(current_app, 'dict_service', None)
+        if dict_svc is None and hasattr(current_app, 'injector'):
+            try:
+                dict_svc = current_app.injector.get(DictionaryService)
+            except Exception:
+                dict_svc = None
+        connector = getattr(dict_svc, 'db_connector', None) if dict_svc else None
+        if connector is None:
+            result.update(skipped=False, error='No dictionary service/connector available')
+            return result
+
+        # Only back up databases that actually exist; a missing DB has
+        # nothing to protect (and backup_database would fail on OPEN).
+        try:
+            connector.execute_command(f"OPEN {db_name}")
+        except Exception as oe:
+            logger.warning(
+                "Pre-destructive backup skipped: cannot OPEN database '%s' "
+                "(assumed absent): %s", db_name, oe,
+            )
+            return result
+
+        manager = current_app.injector.get(BaseXBackupManager)
+        backup = manager.backup_database(
+            db_name, backup_type='manual', description=description
+        )
+        result.update(skipped=False, file_path=backup.file_path)
+        logger.info("Pre-destructive safety backup created: %s", backup.file_path)
+        return result
+    except Exception as e:
+        logger.error(
+            'Pre-destructive backup FAILED for %s: %s', db_name, e, exc_info=True
+        )
+        result.update(skipped=False, error=str(e))
+        return result
+
+
+def _current_basex_db_name() -> str | None:
+    """Best-effort lookup of the current project's BaseX database name."""
+    try:
+        ps = ProjectSettings.query.first()
+        return getattr(ps, 'basex_db_name', None) if ps else None
+    except Exception:
+        return None
 
 
 @settings_bp.route('/', methods=['GET', 'POST'])
@@ -261,6 +322,7 @@ def select_project(project_id: int) -> Any:
 
 @settings_bp.route('/projects/<int:project_id>/delete', methods=['POST'])
 @swag_from({'summary': 'Delete project', 'tags': ['Settings']})
+@admin_required
 def delete_project(project_id: int) -> Any:
     config_manager: ConfigManager = current_app.config_manager
     project = config_manager.get_all_settings()
@@ -274,17 +336,61 @@ def delete_project(project_id: int) -> Any:
     try:
         # Capture DB name before deleting settings
         db_name = target.basex_db_name
-        
-        config_manager.delete_settings(target.project_name)
-        
-        # Drop BaseX database
-        try:
+
+        # Safety backup BEFORE any deletion (fix: data-loss review A2/A3).
+        # A failed backup aborts the whole operation.
+        backup_result = _pre_destructive_backup(
+            db_name, f'pre-delete safety backup (project {target.project_name})'
+        )
+        if backup_result['error']:
+            return jsonify({
+                'success': False,
+                'error': (
+                    'Pre-deletion backup failed; project was NOT deleted: '
+                    + backup_result['error']
+                ),
+            }), 500
+
+        # Drop the BaseX database BEFORE removing the settings row (fix: data-loss
+        # review A9). The previous order deleted the row first and only logged a
+        # failed drop, leaving an orphaned database with no settings row pointing
+        # at it while reporting success. Now a failed (or impossible) drop aborts
+        # while the settings row is still intact, so the operation is retryable
+        # and the database is never orphaned.
+        #
+        # backup_result['skipped'] is True only when there is no db_name or the
+        # DB is absent (nothing to drop); otherwise the backup proved the DB
+        # exists and a connector is available.
+        db_was_present = not backup_result.get('skipped', True)
+        if db_was_present:
             dict_service = current_app.injector.get(DictionaryService)
-            if dict_service and hasattr(dict_service, 'db_connector'):
-                dict_service.db_connector.drop_database(db_name)
-        except Exception as e:
-            logger.error(f"Failed to drop BaseX database {db_name}: {e}")
-            
+            db_connector = getattr(dict_service, 'db_connector', None) if dict_service else None
+            if db_connector is None:
+                logger.error(
+                    "Cannot drop BaseX database '%s': no DictionaryService/db_connector "
+                    "available; refusing to delete the project settings row (would orphan "
+                    "the database).",
+                    db_name,
+                )
+                return jsonify({
+                    'success': False,
+                    'error': (
+                        'Dictionary service unavailable; project was NOT deleted to avoid '
+                        'orphaning its database. Please retry.'
+                    ),
+                }), 500
+            try:
+                db_connector.drop_database(db_name)
+            except Exception as e:
+                logger.error("Failed to drop BaseX database %s: %s", db_name, e)
+                return jsonify({
+                    'success': False,
+                    'error': f'Database drop failed; project was NOT deleted: {e}',
+                }), 500
+
+        # Database dropped (or confirmed absent) -> safe to remove the settings row.
+        config_manager.delete_settings(target.project_name)
+
         return jsonify({'success': True}), 200
     except Exception as e:
         logger.error('Error deleting project: %s', e)
@@ -292,6 +398,7 @@ def delete_project(project_id: int) -> Any:
 
 
 @settings_bp.route('/drop-database', methods=['POST'])
+@admin_required
 @swag_from({
     'summary': 'Drop Database Content',
     'description': 'Drop all content from the dictionary database. This action cannot be undone.',
@@ -317,6 +424,20 @@ def drop_database():
         if not dict_svc:
             return jsonify({'success': False, 'error': 'Dictionary service not available'}), 500
         
+        # Safety backup BEFORE dropping content (fix: data-loss review A2).
+        db_name = _current_basex_db_name()
+        backup_result = _pre_destructive_backup(
+            db_name, f'pre-drop safety backup (action={action})'
+        )
+        if backup_result['error']:
+            return jsonify({
+                'success': False,
+                'error': (
+                    'Pre-drop backup failed; database was NOT dropped: '
+                    + backup_result['error']
+                ),
+            }), 500
+        
         if action == 'drop_ranges':
             # Drop the database and seed the recommended ranges back in —
             # drop_database_content() recreates it empty, so install_recommended_ranges()
@@ -336,7 +457,11 @@ def drop_database():
             dict_svc.drop_database_content()
         
         logger.info('Database operation completed successfully: %s', action)
-        return jsonify({'success': True, 'message': f'Database {action} completed successfully'})
+        return jsonify({
+            'success': True,
+            'message': f'Database {action} completed successfully',
+            'safety_backup': backup_result.get('file_path'),
+        })
     
     except Exception as e:
         logger.error('Error in database operation: %s', e, exc_info=True)
@@ -344,6 +469,7 @@ def drop_database():
 
 
 @settings_bp.route('/import-lift-replace', methods=['POST'])
+@admin_required
 @swag_from({
     'summary': 'Import LIFT file (replace mode)',
     'description': 'Replace the entire database with content from a LIFT file.',
@@ -384,6 +510,20 @@ def import_lift_replace():
         if not dict_svc:
             return jsonify({'success': False, 'error': 'Dictionary service not available'}), 500
 
+        # Safety backup BEFORE replacing content (fix: data-loss review A2).
+        db_name = _current_basex_db_name()
+        backup_result = _pre_destructive_backup(
+            db_name, 'pre-import-lift-replace safety backup'
+        )
+        if backup_result['error']:
+            return jsonify({
+                'success': False,
+                'error': (
+                    'Pre-import backup failed; database was NOT replaced: '
+                    + backup_result['error']
+                ),
+            }), 500
+
         # If a ranges file was uploaded, save it and pass it to the import
         if 'ranges' in request.files and request.files['ranges'].filename:
             ranges_file = request.files['ranges']
@@ -395,7 +535,12 @@ def import_lift_replace():
         count = dict_svc.import_lift(temp_path, mode='replace', ranges_path=ranges_temp_path)
 
         logger.info('LIFT file imported successfully: %d entries', count)
-        return jsonify({'success': True, 'count': count, 'message': f'Imported {count} entries successfully'})
+        return jsonify({
+            'success': True,
+            'count': count,
+            'message': f'Imported {count} entries successfully',
+            'safety_backup': backup_result.get('file_path'),
+        })
 
     except Exception as e:
         logger.error('Error importing LIFT file: %s', e, exc_info=True)
@@ -414,24 +559,76 @@ def import_lift_replace():
                 pass
 
 
+# B5 (data-loss/security review): the health-check endpoint makes server-side
+# requests, so it must not be an unauthenticated SSRF probe. These guard it:
+#  - a fixed allowlist of checkable services (client input can never select
+#    anything beyond the three server-controlled branches below);
+#  - a scheme guard so only http(s) URLs are ever fetched, even if a malicious
+#    scheme (file://, gopher://, …) somehow lands in ProjectSettings.
+ALLOWED_HEALTH_SERVICES = frozenset({'languagetool', 'corpus', 'wordsketch'})
+
+
+def _safe_service_url(url):
+    """Return *url* only if it uses the http(s) scheme, else None (B5)."""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        from urllib.parse import urlparse
+        scheme = (urlparse(url).scheme or '').lower()
+    except Exception:
+        return None
+    return url if scheme in ('http', 'https') else None
+
+
+def _resolve_service_url(configured, default):
+    """Pick a fetchable http(s) URL for a health check (B5).
+
+    Returns ``(url, invalid)``. If a *configured* URL is present but uses a
+    dangerous scheme, returns ``(None, True)`` so the caller reports
+    'invalid-config' instead of fetching it. Falls back to *default* (a safe
+    http(s) URL) when nothing is configured.
+    """
+    if configured:
+        safe = _safe_service_url(configured)
+        if safe is None:
+            return None, True
+        return safe, False
+    return default, False
+
+
 @settings_bp.route("/health-check", methods=["POST"])
+@login_required
 def health_check():
-    """Check health of external services."""
+    """Check health of external services.
+
+    B5 hardening: requires login; restricts the requested services to a fixed
+    allowlist; and only ever fetches http(s) URLs, so neither an unauthenticated
+    caller nor a malicious configured scheme can turn this into an SSRF probe.
+    """
     import requests as http_requests
     from requests.exceptions import RequestException
 
     data = request.get_json() or {}
-    services = data.get('services', ['languagetool', 'corpus', 'wordsketch'])
+    requested = data.get('services') or ['languagetool', 'corpus', 'wordsketch']
+    if not isinstance(requested, list):
+        requested = []
+    # B5: allowlist intersection — client input can never select a service
+    # beyond the three known, server-controlled branches below.
+    services = [s for s in requested if s in ALLOWED_HEALTH_SERVICES]
+
     ps = ProjectSettings.query.first()
     result = {}
 
     if 'languagetool' in services:
-        url = getattr(ps, 'languagetool_url', None) or 'http://localhost:8081'
-        try:
-            resp = http_requests.get(f"{url.rstrip('/')}/v2/check", params={'language': 'en', 'text': 'test'}, timeout=5)
-            result['languagetool'] = {'status': 'ok' if resp.ok else 'unhealthy'}
-        except RequestException:
-            result['languagetool'] = {'status': 'unhealthy'}
+        url, invalid = _resolve_service_url(getattr(ps, 'languagetool_url', None), 'http://localhost:8081')
+        if invalid:
+            result['languagetool'] = {'status': 'invalid-config', 'error': 'URL must use http or https scheme'}
+        else:
+            try:
+                resp = http_requests.get(f"{url.rstrip('/')}/v2/check", params={'language': 'en', 'text': 'test'}, timeout=5)
+                result['languagetool'] = {'status': 'ok' if resp.ok else 'unhealthy'}
+            except RequestException:
+                result['languagetool'] = {'status': 'unhealthy'}
 
     if 'corpus' in services:
         client = getattr(current_app, 'lucene_corpus_client', None)
@@ -443,12 +640,14 @@ def health_check():
     if 'wordsketch' in services:
         try:
             ws_client = get_ws_client()
-            if getattr(ws_client, 'base_url', None):
-                url = ws_client.base_url
+            base = getattr(ws_client, 'base_url', None) if ws_client else None
+            url, invalid = _resolve_service_url(base or getattr(ps, 'wordsketch_url', None), 'http://localhost:8083')
+            if invalid:
+                result['wordsketch'] = {'status': 'invalid-config', 'error': 'URL must use http or https scheme'}
             else:
-                url = getattr(ps, 'wordsketch_url', None) or 'http://localhost:8083'
-                ws_client = WordSketchClient(base_url=url)
-            result['wordsketch'] = {'status': 'ok' if ws_client.is_available() else 'unhealthy'}
+                if not base:
+                    ws_client = WordSketchClient(base_url=url)
+                result['wordsketch'] = {'status': 'ok' if ws_client.is_available() else 'unhealthy'}
         except RequestException:
             result['wordsketch'] = {'status': 'unhealthy'}
 

@@ -70,6 +70,100 @@ class TestSpreadsheetViewAPI:
                 assert data["summary"]["failed"] == 0
                 assert mock_dict_service.update_entry.called
 
+    def test_batch_update_unknown_field_only_fails_item(self, client, app):
+        """B4: a change with ONLY unrecognized keys must not silently succeed."""
+        with app.app_context():
+            mock_dict_service = Mock()
+            dummy_entry = Entry(id="test-entry-1", lexical_unit={"en": "old word"})
+            mock_dict_service.get_entry.return_value = dummy_entry
+            mock_dict_service.update_entry.return_value = True
+
+            orig_get = app.injector.get
+            def mock_get(cls):
+                if cls.__name__ == 'DictionaryService':
+                    return mock_dict_service
+                return orig_get(cls)
+
+            with patch.object(app.injector, 'get', side_effect=mock_get):
+                payload = {
+                    "updates": [
+                        {"id": "test-entry-1", "changes": {"definiton": "typo"}}
+                    ]
+                }
+                response = client.post('/api/bulk/batch-update',
+                                       data=json.dumps(payload), content_type='application/json')
+                # All items failed -> 207 Multi-Status, not a misleading 200
+                assert response.status_code == 207
+                data = response.get_json()
+                assert data["summary"]["success"] == 0
+                assert data["summary"]["failed"] == 1
+                # No write should be attempted for an unrecognized-only change
+                assert not mock_dict_service.update_entry.called
+                result = data["results"][0]
+                assert result["status"] == "error"
+                assert "unrecognized" in result["error"].lower()
+
+    def test_batch_update_mixed_known_and_unknown_warns(self, client, app):
+        """B4: known + unknown keys -> success WITH a warning, not a silent drop."""
+        with app.app_context():
+            mock_dict_service = Mock()
+            dummy_entry = Entry(id="test-entry-1", lexical_unit={"en": "old word"})
+            mock_dict_service.get_entry.return_value = dummy_entry
+            mock_dict_service.update_entry.return_value = True
+
+            orig_get = app.injector.get
+            def mock_get(cls):
+                if cls.__name__ == 'DictionaryService':
+                    return mock_dict_service
+                return orig_get(cls)
+
+            with patch.object(app.injector, 'get', side_effect=mock_get):
+                payload = {
+                    "updates": [
+                        {"id": "test-entry-1",
+                         "changes": {"lexical_unit": "new word", "definiton": "typo"}}
+                    ]
+                }
+                response = client.post('/api/bulk/batch-update',
+                                       data=json.dumps(payload), content_type='application/json')
+                assert response.status_code == 200  # no item fully failed
+                data = response.get_json()
+                assert data["summary"]["success"] == 1
+                assert data["summary"]["failed"] == 0
+                result = data["results"][0]
+                assert result["status"] == "success"
+                assert "warnings" in result
+                assert any("definiton" in w for w in result["warnings"])
+                assert mock_dict_service.update_entry.called
+
+    def test_batch_update_partial_failure_returns_207(self, client, app):
+        """B4: one good item + one bad item -> 207 with accurate counts."""
+        with app.app_context():
+            mock_dict_service = Mock()
+            dummy_entry = Entry(id="test-entry-1", lexical_unit={"en": "old word"})
+            mock_dict_service.get_entry.return_value = dummy_entry
+            mock_dict_service.update_entry.return_value = True
+
+            orig_get = app.injector.get
+            def mock_get(cls):
+                if cls.__name__ == 'DictionaryService':
+                    return mock_dict_service
+                return orig_get(cls)
+
+            with patch.object(app.injector, 'get', side_effect=mock_get):
+                payload = {
+                    "updates": [
+                        {"id": "test-entry-1", "changes": {"lexical_unit": "new word"}},
+                        {"id": "test-entry-1", "changes": {"definiton": "typo"}},
+                    ]
+                }
+                response = client.post('/api/bulk/batch-update',
+                                       data=json.dumps(payload), content_type='application/json')
+                assert response.status_code == 207
+                data = response.get_json()
+                assert data["summary"]["success"] == 1
+                assert data["summary"]["failed"] == 1
+
     def test_spreadsheet_route_renders(self, client):
         response = client.get('/workbench/spreadsheet')
         assert response.status_code == 200

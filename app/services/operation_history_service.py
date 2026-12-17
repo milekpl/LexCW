@@ -7,10 +7,13 @@ import logging
 import os
 import threading
 import tempfile
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, TYPE_CHECKING
 from datetime import datetime
 from app.models.merge_split_operations import MergeSplitOperation, SenseTransfer
 from app.models.backup_models import OperationHistory as OperationHistoryModel
+
+if TYPE_CHECKING:
+    from app.services.event_bus import EventBus
 
 logger = logging.getLogger(__name__)
 

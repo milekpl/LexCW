@@ -49,11 +49,7 @@ def test_form_submission_with_multilingual_data(page: Page, app_url: str) -> Non
     page.click('button[type="submit"]')
     
     # Wait for navigation (should redirect away from /add)
-    page.wait_for_timeout(2000)
-    
-    # Verify submission was successful (not on /add page anymore)
-    assert not page.url.endswith('/add'), \
-        "Form should redirect after successful submission"
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)
 
 
 @pytest.mark.integration
@@ -108,11 +104,7 @@ def test_form_submission_with_grammatical_info(page: Page, app_url: str) -> None
     
     # Submit form
     page.click('button[type="submit"]')
-    page.wait_for_timeout(2000)
-    
-    # Verify submission was successful
-    assert not page.url.endswith('/add'), \
-        "Form should redirect after successful submission"
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)
 
 
 @pytest.mark.integration
@@ -151,11 +143,7 @@ def test_form_submission_with_notes(page: Page, app_url: str) -> None:
     
     # Submit form
     page.click('button[type="submit"]')
-    page.wait_for_timeout(2000)
-    
-    # Verify submission was successful
-    assert not page.url.endswith('/add'), \
-        "Form should redirect after successful submission"
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)
 
 
 @pytest.mark.integration
@@ -187,8 +175,8 @@ def test_edit_form_preserves_data(page: Page, app_url: str) -> None:
     page.locator('textarea.definition-text:visible').first.fill(test_definition)
     
     page.click('button[type="submit"]')
-    page.wait_for_timeout(2000)
-    
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)
+
     # Navigate to entries list
     page.goto(f"{app_url}/entries")
     
@@ -241,8 +229,4 @@ def test_form_handles_special_characters(page: Page, app_url: str) -> None:
     
     # Submit form
     page.click('button[type="submit"]')
-    page.wait_for_timeout(2000)
-    
-    # Verify submission was successful
-    assert not page.url.endswith('/add'), \
-        "Form should handle special characters and submit successfully"
+    page.wait_for_url(lambda url: not url.endswith('/add'), timeout=10000)

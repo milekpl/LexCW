@@ -8,12 +8,40 @@ allowing for unified test execution across both Python and JavaScript codebases.
 import subprocess
 import sys
 import os
-from typing import List, Dict, Any, Optional
+from functools import lru_cache
+from typing import List, Dict, Any
 import json
-import tempfile
 import logging
 
 logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=None)
+def _probe_command(command: tuple, cwd) -> bool:
+    """Run a ``--version`` probe once per (command, cwd) and cache it.
+
+    Tool availability does not change within a test session, and spawning
+    ``npx jest --version`` costs ~1s; many tests ask the same question.
+    """
+    try:
+        result = subprocess.run(
+            list(command), capture_output=True, text=True, timeout=10, cwd=cwd
+        )
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return False
+
+
+# Jest runs are expensive (~4s each plus a cold start) and deterministic
+# within one pytest session, so identical commands are executed once and
+# the normalized result dict is shared.  Keyed by
+# (realpath(project_root), cmd tuple).  See clear_jest_run_cache().
+_JEST_RUN_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
+def clear_jest_run_cache() -> None:
+    """Drop cached Jest run results (test-session hook)."""
+    _JEST_RUN_CACHE.clear()
 
 
 class JSTestRunner:
@@ -31,48 +59,21 @@ class JSTestRunner:
         self.jest_config_path = os.path.join(self.project_root, 'jest.config.js')
         
     def check_node_available(self) -> bool:
-        """Check if Node.js is available in the system."""
-        try:
-            result = subprocess.run(['node', '--version'], 
-                                  capture_output=True, 
-                                  text=True, 
-                                  timeout=10)
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            return False
+        """Check if Node.js is available in the system (probe cached)."""
+        return _probe_command(('node', '--version'), None)
     
     def check_npm_available(self) -> bool:
-        """Check if npm is available in the system."""
-        try:
-            result = subprocess.run(['npm', '--version'], 
-                                  capture_output=True, 
-                                  text=True, 
-                                  timeout=10)
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            return False
+        """Check if npm is available in the system (probe cached)."""
+        return _probe_command(('npm', '--version'), None)
     
     def check_jest_available(self) -> bool:
-        """Check if Jest is available (either globally or locally)."""
-        try:
-            # First try local Jest
-            result = subprocess.run(['npx', 'jest', '--version'], 
-                                  capture_output=True, 
-                                  text=True, 
-                                  timeout=10,
-                                  cwd=self.project_root)
-            if result.returncode == 0:
-                return True
-            
-            # Then try global Jest
-            result = subprocess.run(['jest', '--version'], 
-                                  capture_output=True, 
-                                  text=True, 
-                                  timeout=10,
-                                  cwd=self.project_root)
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            return False
+        """Check if Jest is available (local npx first, then global).
+
+        Both probes are cached per project root for the session.
+        """
+        if _probe_command(('npx', 'jest', '--version'), self.project_root):
+            return True
+        return _probe_command(('jest', '--version'), self.project_root)
     
     def run_jest_tests(self, 
                       test_pattern: str = None, 
@@ -107,7 +108,19 @@ class JSTestRunner:
         
         if verbose:
             cmd.append('--verbose')
-        
+
+        cache_key = (os.path.realpath(self.project_root), tuple(cmd))
+        cached = _JEST_RUN_CACHE.get(cache_key)
+        if cached is not None:
+            logger.debug("Jest run cache hit for: %s", ' '.join(cmd))
+            return cached
+
+        result = self._run_jest_cmd(cmd)
+        _JEST_RUN_CACHE[cache_key] = result
+        return result
+
+    def _run_jest_cmd(self, cmd: List[str]) -> Dict[str, Any]:
+        """Execute one jest invocation and normalize its result dict."""
         try:
             result = subprocess.run(cmd, 
                                   capture_output=True, 

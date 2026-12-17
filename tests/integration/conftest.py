@@ -64,7 +64,10 @@ def isolate_cache(monkeypatch) -> None:
 @pytest.fixture(scope="function")
 def test_db_name() -> str:
     """Return the shared test database name for integration tests."""
-    return os.environ.get('TEST_DB_NAME') or f"test_{importlib.util.sys.modules['uuid'].uuid4().hex[:8]}"
+    if os.environ.get('TEST_DB_NAME'):
+        return os.environ['TEST_DB_NAME']
+    from tests.test_db_safety_utils import generate_safe_db_name
+    return generate_safe_db_name('integration')
 
 # Ensure TEST_DB_NAME is set early (at import time) so tests that call
 # create_app('testing') at module import get the correct DB. This mirrors
@@ -72,10 +75,12 @@ def test_db_name() -> str:
 # test modules that instantiate the app at import time.
 if os.environ.get('TEST_DB_NAME') is None:
     try:
-        import uuid
+        from tests.test_db_safety_utils import generate_safe_db_name
         from tests.basex_test_utils import create_test_db
 
-        test_db = f"test_{uuid.uuid4().hex[:8]}"
+        # Timestamped name → parseable by the stale-DB sweeper if this
+        # session is killed before its teardown drops the database.
+        test_db = generate_safe_db_name('integration')
         os.environ['TEST_DB_NAME'] = test_db
         os.environ['BASEX_DATABASE'] = test_db
 
@@ -101,7 +106,6 @@ def ensure_basex_test_database() -> None:
     `TEST_DB_NAME` and `BASEX_DATABASE` environment variables so the Flask
     app and the DB utilities use the same name consistently.
     """
-    import uuid
     import threading
     from tests.basex_test_utils import create_test_db, drop_test_db
 
@@ -136,8 +140,12 @@ def ensure_basex_test_database() -> None:
     if not connection_result["connected"]:
         pytest.skip(f"BaseX server not available: {connection_result['error'] or 'Connection timed out'}")
 
-    # Use provided TEST_DB_NAME if present (useful for CI), otherwise generate one
-    test_db = os.environ.get('TEST_DB_NAME') or f"test_{uuid.uuid4().hex[:8]}"
+    # Use provided TEST_DB_NAME if present (useful for CI), otherwise generate
+    # a timestamped, safe name. The old ``test_{uuid4().hex[:8]}`` fallback was
+    # NOT parseable by the stale-DB sweeper (no timestamp), so a killed session
+    # leaked its database permanently.
+    from tests.test_db_safety_utils import generate_safe_db_name
+    test_db = os.environ.get('TEST_DB_NAME') or generate_safe_db_name('integration')
 
     # Set env vars so app and utilities see the same DB
     os.environ['TEST_DB_NAME'] = test_db
@@ -651,76 +659,10 @@ def sanitize_mocked_services(app: Flask) -> None:
     yield
 
 
-@pytest.fixture(scope="function", autouse=True)
-def ensure_clean_basex_db(app: Flask) -> None:
-    """Ensure a clean (empty) LIFT dataset exists in TEST_DB_NAME before each test.
-
-    Uses the same delete-and-add logic from tests/basex_test_utils to keep the
-    behavior DRY and safe (avoids DROP/CREATE races).
-    """
-    from tests.basex_test_utils import delete_all_lift_entries, LIFT_RANGES_CONTENT
-    import tempfile
-
-    # CRITICAL: Disconnect ALL database connections to release locks
-    # before attempting cleanup from a different connector.
-    try:
-        from app.services.dictionary_service import DictionaryService
-        from app.services.ranges_service import RangesService
-        from app.services.operation_history_service import OperationHistoryService
-        
-        # Disconnect dictionary service
-        dict_service: DictionaryService = app.injector.get(DictionaryService)
-        if hasattr(dict_service, 'db_connector') and dict_service.db_connector:
-            dict_service.db_connector.disconnect()
-        
-        # Disconnect ranges service
-        ranges_service: RangesService = app.injector.get(RangesService)
-        if hasattr(ranges_service, 'db_connector') and ranges_service.db_connector:
-            ranges_service.db_connector.disconnect()
-        
-        # Clear operation history to prevent state pollution
-        history_service: OperationHistoryService = app.injector.get(OperationHistoryService)
-        history_service.clear_history()
-        
-    except Exception as e:
-        # Log but don't fail the test setup
-        import logging
-        logging.getLogger(__name__).warning(f"Error during database cleanup: {e}")
-
-    # Re-seed minimal BaseX dataset expected by some integration tests.
-    #
-    # Many tests rely on specific fixture entries existing in the shared TEST_DB_NAME.
-    # `delete_all_lift_entries()` purges the dataset; after purge we add back:
-    # - test_entry_1 (used broadly)
-    # - pron_entry_1 and pron_entry_2 (used by pronunciation dedupe/apply integration tests)
-    db_name = os.environ.get('TEST_DB_NAME') or os.environ.get('BASEX_DATABASE')
-    if db_name:
-        try:
-            from app.database.basex_connector import BaseXConnector
-
-            connector = BaseXConnector(
-                host=os.getenv('BASEX_HOST', 'localhost'),
-                port=int(os.getenv('BASEX_PORT', '1984')),
-                username=os.getenv('BASEX_USERNAME', 'admin'),
-                password=os.getenv('BASEX_PASSWORD', 'admin'),
-                database=db_name,
-            )
-            connector.connect()
-
-            # Add ranges doc first so ranges-based services can start.
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.xml', delete=False, encoding='utf-8') as f_ranges:
-                f_ranges.write(LIFT_RANGES_CONTENT)
-                temp_ranges = f_ranges.name
-            try:
-                connector.execute_command(f'ADD "{temp_ranges}"')
-            finally:
-                try:
-                    os.unlink(temp_ranges)
-                except OSError:
-                    pass
-
-            # Seed entries required by pronunciation dedupe tests.
-            sample_lift = '''<?xml version="1.0" encoding="UTF-8"?>
+# Pristine seed content for the shared integration test DB. Reset together by
+# ensure_clean_basex_db (single consolidated purge+seed session). The ranges
+# document is the shared tests.basex_test_utils.LIFT_RANGES_CONTENT constant.
+_SEED_ENTRIES_LIFT = """<?xml version="1.0" encoding="UTF-8"?>
 <lift version="0.13" xmlns="http://fieldworks.sil.org/schemas/lift/0.13">
     <entry id="test_entry_1">
         <lexical-unit>
@@ -761,28 +703,101 @@ def ensure_clean_basex_db(app: Flask) -> None:
             </definition>
         </sense>
     </entry>
-</lift>'''
+</lift>"""
 
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.xml', delete=False, encoding='utf-8') as f_lift:
-                f_lift.write(sample_lift)
-                temp_lift = f_lift.name
-            try:
-                connector.execute_command(f'ADD "{temp_lift}"')
-            finally:
-                try:
-                    os.unlink(temp_lift)
-                except OSError:
-                    pass
-        except Exception as e:
-            import logging
-            logging.getLogger(__name__).warning(
-                'Failed to re-seed BaseX dataset in ensure_clean_basex_db: %s', e
-            )
-        finally:
-            try:
-                connector.disconnect()
-            except Exception:
-                pass
+
+# Content of config/minimal.lift-ranges (~1 MB), cached at module level.
+# Seeded into every reset DB as the 'ranges.lift-ranges' resource so the
+# per-test ensure_recommended_ranges POST hits the idempotent early-return
+# path of DictionaryService.install_recommended_ranges (its XQuery existence
+# check then sees all required ranges) instead of re-adding, re-seeding traits
+# and re-serializing the full document on every test (~0.5 s each).
+# Verified empirically: after seeding, collection() sees the lift-ranges
+# element and every required range id has child elements.
+_MINIMAL_RANGES_CACHE: str | None = None
+
+
+def _get_minimal_ranges_content() -> str:
+    global _MINIMAL_RANGES_CACHE
+    if _MINIMAL_RANGES_CACHE is None:
+        path = os.path.join(
+            os.path.dirname(__file__), '..', '..', 'config', 'minimal.lift-ranges'
+        )
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                _MINIMAL_RANGES_CACHE = f.read()
+        except OSError:
+            # Degrade gracefully: the install fixture's fallback path will do
+            # the full install per test, exactly like before this seeding.
+            _MINIMAL_RANGES_CACHE = ''
+    return _MINIMAL_RANGES_CACHE
+
+
+@pytest.fixture(scope="function", autouse=True)
+def ensure_clean_basex_db(app: Flask) -> None:
+    """Reset the shared TEST_DB_NAME to a pristine seeded state before each test.
+
+    Consolidated purge+seed in ONE connector session via
+    ``tests.basex_test_utils.reset_basex_database`` (drops every resource, then
+    socket-uploads the pristine ones -- no temp files, no server-side file
+    reads). The previous design purged in the ``reset_database_connections``
+    teardown and re-seeded here through a *second* connector session plus two
+    temp-file ADDs; the net per-test state is identical, but one full
+    connect/DROP/re-add round-trip per test is saved.
+    """
+    # CRITICAL: Disconnect ALL database connections to release locks
+    # before attempting cleanup from a different connector.
+    try:
+        from app.services.dictionary_service import DictionaryService
+        from app.services.ranges_service import RangesService
+        from app.services.operation_history_service import OperationHistoryService
+
+        # Disconnect dictionary service
+        dict_service: DictionaryService = app.injector.get(DictionaryService)
+        if hasattr(dict_service, 'db_connector') and dict_service.db_connector:
+            dict_service.db_connector.disconnect()
+
+        # Disconnect ranges service
+        ranges_service: RangesService = app.injector.get(RangesService)
+        if hasattr(ranges_service, 'db_connector') and ranges_service.db_connector:
+            ranges_service.db_connector.disconnect()
+
+        # Clear operation history to prevent state pollution
+        history_service: OperationHistoryService = app.injector.get(OperationHistoryService)
+        history_service.clear_history()
+
+    except Exception as e:
+        # Log but don't fail the test setup
+        import logging
+        logging.getLogger(__name__).warning(f"Error during database cleanup: {e}")
+
+    db_name = os.environ.get('TEST_DB_NAME') or os.environ.get('BASEX_DATABASE')
+    if not db_name:
+        return
+
+    try:
+        from tests.basex_test_utils import reset_basex_database, LIFT_EMPTY_DOC, LIFT_RANGES_CONTENT
+        resources = [
+            # 'minimal_lift.xml' preserves the delete_all_lift_entries invariant
+            # (at least one empty lift resource so filtering/listing tests have
+            # predictable content).
+            ('minimal_lift.xml', LIFT_EMPTY_DOC),
+            ('test_ranges.xml', LIFT_RANGES_CONTENT),
+            ('seed_entries.xml', _SEED_ENTRIES_LIFT),
+        ]
+        minimal_ranges = _get_minimal_ranges_content()
+        if minimal_ranges:
+            # Pre-seed the recommended minimal ranges so
+            # ensure_recommended_ranges short-circuits via the idempotency
+            # check; final DB state equals the post-install state (the install
+            # path ADDs the same file as 'ranges.lift-ranges' anyway).
+            resources.append(('ranges.lift-ranges', minimal_ranges))
+        reset_basex_database(db_name, resources)
+    except Exception as e:
+        import logging
+        logging.getLogger(__name__).warning(
+            'Failed to reset/seed BaseX test DB in ensure_clean_basex_db: %s', e
+        )
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -814,13 +829,10 @@ def reset_database_connections(app: Flask) -> None:
         import logging
         logging.getLogger(__name__).warning(f"Error during database connection reset: {e}")
 
-    db_name = os.environ.get('TEST_DB_NAME') or os.environ.get('BASEX_DATABASE') or 'dictionary_test'
-
-    try:
-        delete_all_lift_entries(db_name)
-    except Exception:
-        # If BaseX isn't available, skip resetting the DB; tests will skip later if needed
-        pass
+    # NOTE: the per-test DB purge (delete_all_lift_entries) used to happen here.
+    # It moved into ensure_clean_basex_db's setup, which now does a single
+    # consolidated purge+seed session, so teardown no longer needs a second
+    # BaseX round-trip; every test still starts from a pristine seeded DB.
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -1062,7 +1074,6 @@ def fail_on_injector_bare_mocks(app: Flask):
 __all__ = [
     'basex_available',
     'test_db_name',
-    'basex_test_connector',
     'dict_service_with_db',
     'flask_test_server',
     'postgres_available',

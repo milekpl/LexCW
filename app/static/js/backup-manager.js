@@ -685,7 +685,8 @@ class BackupManager {
         if (!this.currentBackupId) return;
 
         try {
-            // Get backup details to obtain db_name and file_path
+            // Get backup details to obtain db_name (the restore file is
+            // resolved server-side from the backup ID; no client path is sent).
             const detailsResp = await fetch(`/api/backup/history/${this.currentBackupId}`);
             if (!detailsResp.ok) throw new Error('Failed to fetch backup details');
             const backup = await detailsResp.json();
@@ -693,7 +694,7 @@ class BackupManager {
             const response = await fetch(`/api/backup/restore/${this.currentBackupId}`, {
                 method: 'POST',
                 headers: this.getHeaders(),
-                body: JSON.stringify({ db_name: backup.db_name, backup_file_path: backup.file_path })
+                body: JSON.stringify({ db_name: backup.db_name })
             });
 
             if (response.ok) {

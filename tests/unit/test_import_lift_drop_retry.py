@@ -1,8 +1,41 @@
 import os
 import tempfile
 import time
+
+import pytest
+
+import app.services.dictionary_service as dictionary_service
 from app.services.dictionary_service import DictionaryService
 from app.utils.exceptions import DatabaseError
+
+
+class _RecordingNoSleepTime:
+    """Stand-in for the stdlib ``time`` module inside ``dictionary_service``.
+
+    ``_drop_db_with_retry`` sleeps for the backoff duration (1s, 2s, 4s,
+    8s, …) after every locked-database failure; a DROP that always fails
+    burns the full retry budget (~40s wall clock) per test.  Sleeping
+    here is a no-op that records the call; the retry logic itself is
+    unchanged.  Any other attribute (``time.time`` etc.) delegates to
+    the real module.
+    """
+
+    def __init__(self):
+        self.sleeps = []
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture(autouse=True)
+def fast_retry_backoff(monkeypatch):
+    """Zero out retry backoff sleeps for every test in this module."""
+    fake_time = _RecordingNoSleepTime()
+    monkeypatch.setattr(dictionary_service, 'time', fake_time)
+    return fake_time
 
 
 class FakeAdmin:

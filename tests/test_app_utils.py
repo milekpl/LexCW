@@ -7,7 +7,10 @@ to reset Flask app state without requiring direct access to the app context.
 
 import os
 import sys
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from flask import Flask
 
 # Global reference to the last created Flask app for test utilities
 _test_app_ref: Optional['Flask'] = None

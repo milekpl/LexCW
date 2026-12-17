@@ -8,11 +8,35 @@ using the centralized validation engine.
 from __future__ import annotations
 
 import json
+import re
 from flask import Blueprint, request, jsonify, current_app
 from flasgger import swag_from
 from typing import Dict, Any, List
 
 from app.services.validation_engine import ValidationEngine, ValidationResult
+
+
+def _sanitize_rule_for_json(rule_config: Any) -> Any:
+    """Return a JSON-safe copy of a rule configuration.
+
+    ``ValidationEngine._load_rules`` injects pre-compiled ``re.Pattern``
+    objects (``compiled_pattern`` / ``compiled_not_pattern``) into each
+    rule's validation config; those are not JSON serializable and would
+    break the HTTP endpoints.  The engine caches rule configs at class
+    level, so the cache must not be mutated: this rebuilds dicts/lists
+    and stringifies patterns without touching the originals.
+    """
+    def _convert(obj: Any) -> Any:
+        if isinstance(obj, dict):
+            return {
+                k: (v.pattern if isinstance(v, re.Pattern) else _convert(v))
+                for k, v in obj.items()
+            }
+        if isinstance(obj, (list, tuple)):
+            return [_convert(item) for item in obj]
+        return obj
+
+    return _convert(rule_config)
 
 
 validation_service_bp = Blueprint('validation_service', __name__)
@@ -346,12 +370,21 @@ def get_validation_rules() -> tuple[Dict[str, Any], int]:
     try:
         engine = ValidationEngine()
         
-        # Get categories and priorities from the engine
-        categories = list(set(rule.get('category') for rule in engine.rules.values()))
+        # Get categories and priorities from the engine (sorted for stable
+        # output; rules without a category drop out instead of serializing
+        # as null entries)
+        categories = sorted({
+            rule.get('category')
+            for rule in engine.rules.values()
+            if rule.get('category')
+        })
         priorities = ['critical', 'warning', 'informational']
         
         response = {
-            'rules': engine.rules,
+            'rules': {
+                rule_id: _sanitize_rule_for_json(rule_config)
+                for rule_id, rule_config in engine.rules.items()
+            },
             'categories': categories,
             'priorities': priorities
         }
@@ -423,7 +456,7 @@ def get_validation_rule(rule_id: str) -> tuple[Dict[str, Any], int]:
         if rule_id not in engine.rules:
             return {'error': f'Validation rule {rule_id} not found'}, 404
         
-        rule = engine.rules[rule_id].copy()
+        rule = _sanitize_rule_for_json(engine.rules[rule_id])
         rule['rule_id'] = rule_id
         
         return rule, 200

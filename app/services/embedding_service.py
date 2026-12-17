@@ -265,6 +265,7 @@ class EmbeddingService:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Build or rebuild Qdrant vector index for all senses in BaseX database."""
+        from flask import current_app
         from app.models.project_settings import ProjectSettings, db
 
         if dictionary_service is None:
@@ -822,6 +823,10 @@ class EmbeddingService:
         if sample_size and sample_size < total_entries:
             entries = entries[:sample_size]
             total_entries = len(entries)
+
+        # The set of entry_ids in the (possibly truncated) working sample. Used
+        # below to discard Qdrant hits that point outside this batch's scope.
+        sampled_ids = {e["entry_id"] for e in entries}
 
         if progress_callback:
             progress_callback(total_entries, 0, f"Encoding {total_entries} entries...")

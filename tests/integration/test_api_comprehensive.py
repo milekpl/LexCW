@@ -256,9 +256,13 @@ class TestValidationAPI:
     
     @pytest.mark.integration
     def test_validation_rules_success(self, client):
-        """Test validation rules endpoint."""
+        """Test validation rules endpoint (real ValidationEngine-driven rules)."""
         response = client.get('/api/validation/rules')
         
         assert response.status_code == 200
         data = json.loads(response.data)
-        assert 'required_fields' in data
+        # Real implementation (validation_service_bp) returns engine rules + metadata
+        assert 'rules' in data
+        assert 'categories' in data
+        assert 'priorities' in data
+        assert isinstance(data['rules'], dict) and data['rules']

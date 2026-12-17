@@ -683,36 +683,14 @@ def update_entry(entry_id: str) -> Any:
         # SANITIZE: Remove empty/template senses that have no meaningful content.
         # This protects against ghost/default template senses being included in
         # the submitted data (client-side template elements sometimes leak).
+        # Only truly empty senses are dropped; any sense carrying real content
+        # (definition, gloss, examples, notes, grammatical info, ...) is kept.
+        # See app/utils/sense_sanitize.py: the previous definition/gloss-only
+        # check also silently discarded senses stored under the plural keys
+        # (definitions/glosses) or carrying content in other fields.
         try:
-            sanitized_senses = []
-            for s in data.get("senses", []) or []:
-                has_definition = False
-                has_gloss = False
-                defs = s.get("definition") or {}
-                glosses = s.get("gloss") or {}
-                # Check nested structures for non-empty text
-                for val in defs.values() if isinstance(defs, dict) else []:
-                    if isinstance(val, dict) and val.get("text", "").strip():
-                        has_definition = True
-                        break
-                    if isinstance(val, str) and val.strip():
-                        has_definition = True
-                        break
-                for val in glosses.values() if isinstance(glosses, dict) else []:
-                    if isinstance(val, dict) and val.get("text", "").strip():
-                        has_gloss = True
-                        break
-                    if isinstance(val, str) and val.strip():
-                        has_gloss = True
-                        break
-
-                if has_definition or has_gloss:
-                    sanitized_senses.append(s)
-                else:
-                    logger.info(
-                        f"[SENSE UPDATE] Dropping empty/template sense from submission: id={s.get('id')}"
-                    )
-            data["senses"] = sanitized_senses
+            from app.utils.sense_sanitize import sanitize_submitted_senses
+            data["senses"] = sanitize_submitted_senses(data.get("senses", []) or [])
         except Exception as e:
             logger.warning(f"[SENSE UPDATE] Failed to sanitize senses: {e}")
 
@@ -839,42 +817,14 @@ def delete_entry(entry_id: str) -> Any:
         errors.append(f"dict: {e}")
         logger.error(f"dict_service delete_entry failed for {entry_id}: {e}")
 
-    # Last resort: try a raw BaseX delete
-    try:
-        from app.services.dictionary_service import get_dictionary_service
-        ds = get_dictionary_service()
-        connector = ds.db_connector
-        test_db = os.environ.get('TEST_DB_NAME') or current_app.config.get('BASEX_DATABASE', 'dictionary')
-        check = connector.execute_query(
-            f"exists(collection('{test_db}')//*[local-name()='entry'][@id='{entry_id}'])"
-        )
-        if 'true' in check.strip().lower():
-            connector.execute_update(
-                f"delete node collection('{test_db}')//*[local-name()='entry'][@id='{entry_id}']"
-            )
-            logger.info(f"Deleted entry {entry_id} via raw BaseX")
-            return jsonify({"success": True})
-        errors.append("raw BaseX: not in database")
-    except Exception as e:
-        errors.append(f"raw BaseX: {e}")
-        logger.debug(f"Raw BaseX delete failed for {entry_id}: {e}")
-
-    # Clean up orphaned revision records (entry exists only in revision table)
-    try:
-        from app.models.entry_revision import EntryRevision
-        from app.models.workset_models import db
-        deleted = EntryRevision.query.filter_by(entry_id=entry_id).delete()
-        db.session.commit()
-        if deleted:
-            logger.info(f"Cleaned up {deleted} orphan revision(s) for {entry_id}")
-            return jsonify({"success": True, "note": "orphan revisions cleaned"})
-        errors.append("no orphan revisions")
-    except Exception as e:
-        errors.append(f"revision cleanup: {e}")
-        logger.debug(f"Revision cleanup failed for {entry_id}: {e}")
-    except Exception as e:
-        errors.append(f"raw BaseX: {e}")
-        logger.warning(f"Raw BaseX delete failed for {entry_id}: {e}")
+    # NOTE (data-loss review fix A4/B1): a raw-XQuery "last resort" delete
+    # used to live here. It interpolated entry_id directly into XQuery
+    # (an id like `' or true() or @id='` matched ALL entries) and ran even
+    # after the authoritative services had rejected the delete. It also
+    # auto-deleted revision records and returned HTTP 200 even when nothing
+    # had been deleted, destroying audit history. Deleting a non-existent
+    # entry is now a clean 404; revision records are never touched here
+    # (orphan-revision GC belongs in a dedicated maintenance task).
 
     msg = f"Entry with ID '{entry_id}' not found in any service"
     logger.warning(f"Delete failed for {entry_id}: {'; '.join(errors)}")

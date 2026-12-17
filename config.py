@@ -3,13 +3,75 @@ Configuration settings for the Lexicographic Curation Workbench.
 """
 
 import os
+import secrets
 from datetime import timedelta
+
+
+def resolve_secret_key(app) -> str:
+    """Resolve a safe SECRET_KEY for the given app (fix: data-loss review A12).
+
+    The old code fell back to the literal ``'hard-to-guess-string'`` whenever the
+    ``SECRET_KEY`` env var was unset. That string is public (it lives in the repo),
+    so every session cookie was signed with a known key — anyone could forge one
+    and authenticate as any user. This function removes that fallback:
+
+      * If ``SECRET_KEY`` is set (env var or instance config), use it.
+        (The env var is checked directly as well as via the config class,
+        because ``Config.SECRET_KEY`` snapshots the environment at import
+        time and may miss vars set later by a launcher or a test.)
+      * Else in production (``REQUIRE_SECRET_KEY``), fail startup loudly rather
+        than run with a forgeable key.
+      * Else (development/testing) generate a random key and persist it to the
+        instance folder so dev sessions survive restarts without ever hardcoding
+        a secret. If persistence fails, an ephemeral random key is used.
+    """
+    key = app.config.get('SECRET_KEY') or os.environ.get('SECRET_KEY')
+    if key:
+        return key
+
+    if app.config.get('REQUIRE_SECRET_KEY', False):
+        raise RuntimeError(
+            'SECRET_KEY is not set. In production it MUST be provided via the '
+            'SECRET_KEY environment variable (or instance/config.py). Generate one '
+            "with: python -c 'import secrets; print(secrets.token_hex(32))'"
+        )
+
+    # Development / testing: generate a random key and persist it next to the
+    # instance folder so sessions survive restarts (no more surprise logouts),
+    # without ever embedding a secret in the source tree.
+    instance_path = getattr(app, 'instance_path', None) or os.getcwd()
+    try:
+        os.makedirs(instance_path, exist_ok=True)
+        key_path = os.path.join(instance_path, 'secret_key')
+        if os.path.exists(key_path):
+            with open(key_path, 'r', encoding='utf-8') as fh:
+                stored = fh.read().strip()
+            if stored:
+                return stored
+        generated = secrets.token_hex(32)
+        with open(key_path, 'w', encoding='utf-8') as fh:
+            fh.write(generated)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+        return generated
+    except OSError:
+        # Persistence failed (read-only FS, etc.) — fall back to an ephemeral
+        # random key. Sessions won't survive a restart, but the key is never
+        # the hardcoded public value.
+        return secrets.token_hex(32)
 
 
 class Config:
     """Base configuration class."""
 
-    SECRET_KEY = os.environ.get('SECRET_KEY') or 'hard-to-guess-string'
+    # No hardcoded fallback (data-loss review A12). Resolved at startup by
+    # resolve_secret_key(): production must set SECRET_KEY; dev/testing get a
+    # generated, persisted random key. REQUIRE_SECRET_KEY is flipped on in
+    # ProductionConfig.
+    SECRET_KEY = os.environ.get('SECRET_KEY')
+    REQUIRE_SECRET_KEY = False
 
     # Session cookie hardening. None of these were set, which left the session
     # cookie readable by JavaScript (so any XSS becomes account takeover), sent
@@ -83,6 +145,11 @@ class DevelopmentConfig(Config):
     DEBUG = True
     TESTING = False
 
+    # Data-loss review A13: a 14-day "remember me" window is fine for production
+    # but unnecessarily broad in development, where SECURE cookies are off (no
+    # TLS) and the same machine may be shared. Keep dev sessions short.
+    PERMANENT_SESSION_LIFETIME = timedelta(days=1)
+
     # Logging configuration to reduce noise
     LOG_EXEMPT_PATHS = frozenset({'/static/', '/favicon.ico', '/health', '/apidocs/', '/apispec.json'})
     LOG_BASEX_QUERIES = False  # Set to True for debugging
@@ -128,6 +195,10 @@ class ProductionConfig(Config):
 
     DEBUG = False
     TESTING = False
+
+    # Data-loss review A12: production must never run with a generated or
+    # hardcoded key. Fail startup if SECRET_KEY is unset.
+    REQUIRE_SECRET_KEY = True
 
     # The session cookie is a bearer credential: never send it in the clear.
     SESSION_COOKIE_SECURE = True

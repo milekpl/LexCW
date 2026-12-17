@@ -16,6 +16,7 @@ import time
 import requests
 import pytest
 from typing import Any, Dict
+from tests.e2e.wait_helpers import wait_for
 from playwright.sync_api import Page, expect
 
 
@@ -134,7 +135,8 @@ def test_create_entry_with_gloss(page: Page, app_url: str) -> None:
     add_gloss_btn = page.locator('button.add-gloss-language-btn').first
     if add_gloss_btn.count() > 0:
         add_gloss_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('input.gloss-text').count() > 0,
+                 message='gloss input after add-gloss-language-btn click')
 
     # Find and fill gloss field - use the pattern from render_multilingual_item macro
     # The name pattern is senses[INDEX].gloss.LANG.text
@@ -200,7 +202,8 @@ def test_create_entry_with_multilingual_gloss(page: Page, app_url: str) -> None:
     add_gloss_btn = page.locator('button.add-gloss-language-btn').first
     if add_gloss_btn.count() > 0:
         add_gloss_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('input.gloss-text').count() > 0,
+                 message='gloss input after add-gloss-language-btn click')
 
     # Fill EN gloss - gloss uses input field, not textarea
     gloss_inputs = page.locator('input.gloss-text')
@@ -211,7 +214,8 @@ def test_create_entry_with_multilingual_gloss(page: Page, app_url: str) -> None:
     add_gloss_btn = page.locator('button.add-gloss-language-btn').first
     if add_gloss_btn.count() > 0 and add_gloss_btn.is_visible():
         add_gloss_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('input.gloss-text').count() > 1,
+                 message='second gloss input after add-gloss-language-btn click')
 
         # Fill PL gloss
         all_gloss_inputs = page.locator('input.gloss-text')
@@ -405,7 +409,8 @@ def test_gloss_roundtrip(page: Page, app_url: str) -> None:
     add_gloss_btn = page.locator('button.add-gloss-language-btn').first
     if add_gloss_btn.count() > 0:
         add_gloss_btn.click()
-        page.wait_for_timeout(500)
+        wait_for(page, lambda: page.locator('input.gloss-text').count() > 0,
+                 message='gloss input after add-gloss-language-btn click')
 
     gloss_input = page.locator('input.gloss-text').first
     if gloss_input.count() > 0:

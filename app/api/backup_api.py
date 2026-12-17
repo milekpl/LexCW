@@ -7,6 +7,7 @@ from flask import Blueprint, request, jsonify, current_app
 from typing import Union, Tuple, Dict, Any
 
 from app.services.backup_service import get_backup_service
+from app.utils.auth_decorators import admin_required
 from app.utils.exceptions import ValidationError
 
 # Create the blueprint for backup API routes
@@ -120,19 +121,23 @@ def get_backup_history() -> Union[Dict[str, Any], Tuple[Dict[str, Any], int]]:
 
 
 @backup_api.route('/restore/<backup_id>', methods=['POST'])
+@admin_required
 def restore_backup(backup_id: str) -> Union[Dict[str, Any], Tuple[Dict[str, Any], int]]:
     try:
-        data = request.get_json()
-        if not data:
-            return jsonify({'success': False, 'error': 'No request body provided'}), 400
+        data = request.get_json(silent=True) or {}
 
         db_name = data.get('db_name')
         backup_file_path = data.get('backup_file_path')
-        if not db_name or not backup_file_path:
+        if not db_name:
             return jsonify({
                 'success': False,
-                'error': 'Database name and backup file path are required'
+                'error': 'Database name is required'
             }), 400
+        # NOTE: backup_file_path from the client is intentionally no longer
+        # required. The restore path is resolved server-side from backup_id
+        # and constrained to the backup directory (see
+        # BaseXBackupManager.restore_database). If supplied, it is only
+        # compared against the resolved path for a warning.
 
         service = get_backup_service()
         try:
@@ -162,6 +167,9 @@ def validate_backup(backup_file_path: str) -> Union[Dict[str, Any], Tuple[Dict[s
     try:
         service = get_backup_service()
         return jsonify(service.validate_backup(backup_file_path))
+    except ValidationError as ve:
+        # Path outside backup directory, missing file, or directory path.
+        return jsonify({'success': False, 'error': str(ve)}), 400
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500
 
@@ -257,6 +265,7 @@ def backup_directory():
 
 
 @backup_api.route('/<backup_id>', methods=['DELETE'])
+@admin_required
 def delete_backup(backup_id: str) -> Union[Dict[str, Any], Tuple[Dict[str, Any], int]]:
     try:
         service = get_backup_service()

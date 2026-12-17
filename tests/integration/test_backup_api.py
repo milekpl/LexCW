@@ -93,10 +93,11 @@ class TestBackupAPI:
     def test_validate_backup(self, client, app):
         """Test validating a backup file."""
         with app.app_context():
-            # This will likely return 404 since the file path doesn't exist
+            # Path is missing and outside the backup directory; the route
+            # now rejects such paths deterministically with 400 (A14) instead
+            # of surfacing a 500. 404/500 remain tolerated for other setups.
             response = client.get('/api/backup/validate/nonexistent/path.lift')
-            # May return 200 with error in data, or 500, or 404
-            assert response.status_code in [200, 404, 500]
+            assert response.status_code == 400
 
     def test_history_includes_metadata(self, client, app):
         """Test that backup history returns entries with metadata when present."""

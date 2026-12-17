@@ -12,7 +12,6 @@
 import pytest
 import time
 import hashlib
-import os
 from pathlib import Path
 from datetime import datetime
 from typing import Optional, Dict, List
@@ -82,73 +81,6 @@ def require_test_file(size_category: str, reason: str = "testing"):
             f"Please add the file for {reason}."
         )
     return filepath
-
-
-# =============================================================================
-# File Generation (for creating test fixtures from source)
-# =============================================================================
-
-def generate_test_file_from_source(
-    source_path: Path,
-    target_path: Path,
-    target_size_mb: int,
-    entry_template: Optional[Dict] = None
-) -> Path:
-    """Generate a test LIFT file of approximately target_size_mb.
-
-    Args:
-        source_path: Path to source LIFT file to use as template
-        target_path: Path for output file
-        target_size_mb: Target file size in MB
-        entry_template: Optional template for entry modifications
-
-    Returns:
-        Path to generated file
-    """
-    import xml.etree.ElementTree as ET
-
-    target_size = target_size_mb * 1_000_000
-
-    # Parse source
-    tree = ET.parse(source_path)
-    root = tree.getroot()
-
-    # Count existing entries
-    entries = root.findall(".//entry")
-    original_count = len(entries)
-
-    if original_count == 0:
-        raise ValueError("Source file has no entries")
-
-    # Calculate entries needed
-    avg_entry_size = os.path.getsize(source_path) / original_count
-    entries_needed = int(target_size / avg_entry_size)
-
-    # Clone entries until target size reached
-    while os.path.getsize(target_path) < target_size:
-        for entry in entries:
-            cloned = ET.fromstring(ET.tostring(entry))
-            # Modify GUID to avoid duplicates
-            guid_elem = cloned.find("guid")
-            if guid_elem is not None:
-                import uuid
-                guid_elem.text = str(uuid.uuid4())
-
-            # Modify lexical unit
-            lex_unit = cloned.find(".//lexical-unit")
-            if lex_unit is not None:
-                form = lex_unit.find(".//form")
-                if form is not None:
-                    text = form.find(".//text")
-                    if text is not None:
-                        import uuid
-                        text.text = f"{text.text}_{uuid.uuid4().hex[:8]}"
-
-            root.append(cloned)
-
-    # Write output
-    tree.write(target_path, encoding="utf-8", xml_declaration=True)
-    return target_path
 
 
 # =============================================================================
@@ -452,82 +384,6 @@ class DictionaryPage:
         return None
 
 
-class EditorPage:
-    """Page object for entry editing."""
-
-    def __init__(self, page):
-        self.page = page
-
-    def navigate(self, base_url: str, dictionary_id: int):
-        """Navigate to editor view."""
-        self.page.goto(f"{base_url}/curate/{dictionary_id}")
-
-    def wait_for_loaded(self, timeout: int = 30) -> bool:
-        """Wait for editor to load."""
-        try:
-            self.page.wait_for_selector(".editor-loaded", timeout=timeout * 1000)
-            return True
-        except Exception:
-            return False
-
-    def get_entry_count(self) -> int:
-        """Get total entry count."""
-        try:
-            return int(self.page.locator(".total-entries").inner_text())
-        except Exception:
-            return 0
-
-    def open_entry_for_edit(self, entry_id: str):
-        """Open an entry for editing."""
-        self.page.click(f"[data-entry-id='{entry_id}'] .edit-button")
-        self.page.wait_for_selector(".entry-editor-open")
-
-    def set_definition(self, definition: str):
-        """Set the definition field."""
-        self.page.fill(".definition-field", definition)
-
-    def save_entry(self):
-        """Save the current entry."""
-        self.page.click(".save-button")
-        self.page.wait_for_selector(".save-complete", timeout=10000)
-
-    def is_save_successful(self) -> bool:
-        """Check if last save was successful."""
-        return self.page.locator(".save-success").is_visible()
-
-    def wait_for_save_completion(self, timeout: int = 30):
-        """Wait for save to complete."""
-        self.page.wait_for_selector(".save-complete", timeout=timeout * 1000)
-
-    def cancel_edit(self):
-        """Cancel the current edit."""
-        self.page.click(".cancel-button")
-
-    def delete_entry(self, entry_id: str):
-        """Initiate delete for an entry."""
-        self.page.click(f"[data-entry-id='{entry_id}'] .delete-button")
-
-    def confirm_delete(self):
-        """Confirm deletion."""
-        self.page.click(".confirm-delete-button")
-
-    def is_delete_confirmation_visible(self) -> bool:
-        """Check if delete confirmation is visible."""
-        return self.page.locator(".delete-confirmation").is_visible()
-
-    def wait_for_deletion_completion(self, timeout: int = 30):
-        """Wait for deletion to complete."""
-        self.page.wait_for_selector(".deletion-complete", timeout=timeout * 1000)
-
-    def is_delete_successful(self) -> bool:
-        """Check if last delete was successful."""
-        return self.page.locator(".delete-success").is_visible()
-
-    def entry_exists(self, entry_id: str) -> bool:
-        """Check if entry still exists."""
-        return self.page.locator(f"[data-entry-id='{entry_id}']").is_visible()
-
-
 # =============================================================================
 # Pytest Fixtures
 # =============================================================================
@@ -536,12 +392,6 @@ class EditorPage:
 def available_test_files():
     """Get dictionary of available test files."""
     return get_available_test_files()
-
-
-@pytest.fixture
-def small_test_file():
-    """Provide path to small test file (skips if not found)."""
-    return require_test_file("small", "small file testing")
 
 
 @pytest.fixture
@@ -598,21 +448,6 @@ class TestFileAvailability:
             size_mb = path.stat().st_size / 1_000_000
             entries = count_entries_in_lift(path)
             print(f"  {category}: {path.name} ({size_mb:.1f} MB, {entries} entries)")
-
-
-class TestFileGeneration:
-    """Generate test files from source (requires source file)."""
-
-    def test_generate_small_file(self, small_test_file, tmp_path):
-        """Generate 1MB test file from small source."""
-        if not small_test_file:
-            pytest.skip("Source file not available")
-
-        # This would use the generation function
-        # output = tmp_path / "generated-small.lift"
-        # generate_test_file_from_source(small_test_file, output, 1)
-        # assert output.stat().st_size > 1_000_000
-        pytest.skip("Generation not implemented - generate externally")
 
 
 class TestImportPerformance:
