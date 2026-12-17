@@ -226,3 +226,34 @@ class TestOperationHistoryService:
 
         # Verify no event_bus attribute when not provided
         assert service.event_bus is None
+
+    def test_get_all_transfers_does_not_poison_history_cache(self):
+        """Regression: get_all_transfers() used to mutate the live history-cache
+        dicts in place via SenseTransfer.from_dict (popping sense_id /
+        original_entry_id / new_entry_id and converting transfer_date to a
+        datetime). Every later json.dump of the history then raised
+        'Object of type datetime is not JSON serializable', which surfaced as
+        HTTP 500 on entry creation in the e2e suite. from_dict must be
+        non-mutating and the cache must stay JSON-safe."""
+        self.service.record_transfer(
+            SenseTransfer(sense_id='s1', original_entry_id='e1', new_entry_id='e2')
+        )
+
+        transfers = self.service.get_all_transfers()
+        assert len(transfers) == 1
+        assert isinstance(transfers[0].transfer_date, datetime)
+
+        # Cache must still hold JSON-safe strings with all keys intact.
+        cache = self.service._read_history()
+        cached = cache['transfers'][0]
+        assert isinstance(cached['transfer_date'], str)
+        assert cached['sense_id'] == 's1'
+        assert cached['original_entry_id'] == 'e1'
+        assert cached['new_entry_id'] == 'e2'
+
+        # A subsequent write must serialize cleanly (raised TypeError before).
+        self.service.record_operation(operation_type='create', data={'after': {'id': 'x'}})
+        with open(self.temp_file.name) as f:
+            on_disk = json.load(f)
+        assert isinstance(on_disk['transfers'][0]['transfer_date'], str)
+        assert len(on_disk['operations']) == 1

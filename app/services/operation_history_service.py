@@ -348,4 +348,6 @@ class OperationHistoryService:
         """
         with self._file_lock:
             history = self._read_history()
-        return [SenseTransfer.from_dict(t) for t in history['transfers']]
+        # dict(t): keep the live history cache unmutated (from_dict is
+        # non-mutating since the cache-poisoning fix; copy is belt-and-braces).
+        return [SenseTransfer.from_dict(dict(t)) for t in history['transfers']]

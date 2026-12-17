@@ -67,6 +67,7 @@ class MergeSplitOperation(BaseModel):
         """
         Create a MergeSplitOperation instance from a dictionary.
         """
+        data = dict(data)  # non-mutating: callers may pass shared/cached dicts
         operation_type = data.pop("operation_type")
         source_id = data.pop("source_id")
         if 'timestamp' in data and isinstance(data['timestamp'], str):
@@ -131,6 +132,10 @@ class SenseTransfer(BaseModel):
         """
         Create a SenseTransfer instance from a dictionary.
         """
+        # Non-mutating: get_all_transfers() passes live history-cache dicts here;
+        # popping/ISO-converting in place poisoned the cache (datetime objects
+        # broke every later json.dump -> 500 on entry creation).
+        data = dict(data)
         sense_id = data.pop("sense_id")
         original_entry_id = data.pop("original_entry_id")
         new_entry_id = data.pop("new_entry_id")

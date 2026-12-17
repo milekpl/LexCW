@@ -83,6 +83,7 @@ class Backup(BaseModel):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "Backup":
         """Create a Backup instance from a dictionary."""
+        data = dict(data)  # non-mutating: never pop/convert the caller's dict
         # Extract the required arguments for initialization
         db_name = data.pop('db_name')
         type_ = data.pop('type')
@@ -154,6 +155,7 @@ class ScheduledBackup(BaseModel):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ScheduledBackup":
         """Create a ScheduledBackup instance from a dictionary."""
+        data = dict(data)  # non-mutating: never pop/convert the caller's dict
         # Extract the required arguments for initialization
         db_name = data.pop('db_name')
         interval = data.pop('interval')
@@ -221,6 +223,7 @@ class OperationHistory(BaseModel):
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "OperationHistory":
         """Create an OperationHistory instance from a dictionary."""
+        data = dict(data)  # non-mutating: never pop/convert the caller's dict
         # Extract the required arguments for initialization
         type_ = data.pop('type')
         data_json = data.pop('data')
