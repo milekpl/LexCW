@@ -38,7 +38,7 @@
                                 <td>{{ m.name }}</td>
                                 <td><span class="badge bg-info">{{ m.file_type }}</span></td>
                                 <td>{{ m.field_mappings|length }}</td>
-                                <td class="text-muted small">{{ m.description|truncate(60) or '' }}</td>
+                                <td class="text-muted small">{{ (m.description or '')|truncate(60) }}</td>
                                 <td class="small">{{ m.updated_at.strftime('%Y-%m-%d') if m.updated_at else '' }}</td>
                                 <td>
                                     <a href="{{ url_for('main.import_mapping_edit', mapping_id=m.id) }}"

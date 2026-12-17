@@ -49,12 +49,17 @@ class ImportMapping(db.Model):
         Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
 
-    field_mappings: List[ImportFieldMapping] = relationship(
+    # NOTE: keep the forward references QUOTED inside List[...]. With
+    # `from __future__ import annotations` + __allow_unmapped__, an unquoted
+    # List[Class] annotation makes SQLAlchemy 2.x silently configure this
+    # one-to-many as a SCALAR relationship (uselist=False -> attribute is None
+    # instead of []). See tests/unit/test_annotation_relationship_regression.py.
+    field_mappings: List["ImportFieldMapping"] = relationship(
         "ImportFieldMapping",
         back_populates="mapping",
         cascade="all, delete-orphan",
     )
-    language_mappings: List[ImportLanguageMapping] = relationship(
+    language_mappings: List["ImportLanguageMapping"] = relationship(
         "ImportLanguageMapping",
         back_populates="mapping",
         cascade="all, delete-orphan",

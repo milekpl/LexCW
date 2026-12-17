@@ -573,10 +573,16 @@ class DictionaryService:
             self.logger.debug("Found ranges file by same-name: %s", same_dir_path)
             return same_dir_path
 
-        # Strategy 3b: Look for any .lift-ranges or ranges.* files in the same directory
+        # Strategy 3b: Look for .lift-ranges (or ranges-named XML) files in the
+        # same directory. The extension filter is deliberate: uploads are staged
+        # via tempfile into a shared directory (/tmp), and an unrestricted
+        # substring match once hijacked an unrelated "probe_ranges_seed.py"
+        # that happened to live there — BaseX then failed parsing it as XML
+        # ("Content is not allowed in prolog") and aborted the whole import.
         try:
             for fname in os.listdir(dir_path or '.'):
-                if fname.endswith('.lift-ranges') or 'ranges' in fname.lower():
+                low = fname.lower()
+                if low.endswith('.lift-ranges') or (low.endswith('.xml') and 'ranges' in low):
                     candidate = os.path.join(dir_path, fname)
                     if os.path.exists(candidate):
                         self.logger.debug("Found ranges file by scanning directory: %s", candidate)

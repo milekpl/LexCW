@@ -30,7 +30,10 @@ class Workset(db.Model):
     # UI settings — per-workset column visibility, sort order, etc.
     ui_settings: dict = Column(JSON, nullable=True, default=dict)
 
-    entries: List[WorksetEntry] = relationship(
+    # NOTE: keep the forward reference QUOTED inside List[...] — see the
+    # comment in app/models/import_mapping.py: an unquoted List[Class]
+    # annotation silently degrades this one-to-many to a scalar (None).
+    entries: List["WorksetEntry"] = relationship(
         "WorksetEntry", back_populates="workset", cascade="all, delete-orphan"
     )
     created_by = relationship(
