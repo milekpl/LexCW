@@ -952,3 +952,59 @@ entry's gloss); snapshotting an unknown entry logs and skips (no crash), and
 Test-side lessons: naive substring matching in assertions hit the
 "domesti**cat**ed" trap — use word-boundary regexes; partial-failure batch
 paths must assert 207, not 200.
+
+## Round 12 — e2e proposal #10: display profiles (COMMITTED)
+
+New file `tests/e2e/test_display_profiles_e2e.py` — **24 tests, 24/24 pass in
+~14s** (live server + gold BaseX DB). Coverage: profile CRUD
+(`POST/GET/DELETE /api/profiles`, unique-name 400, list envelope
+`{profiles, count}`), default-profile flow (set/unset/restore, 404 when none),
+export→import round trip with fresh id, `POST /api/profiles/preview`
+rendering the gold entry (html contains the headword, no
+`entry-render-error`) and rendering **genuinely changing with profile
+config** (custom CSS embedded verbatim; different configs → different html),
+unknown-entry fallback to the built-in sample, stored-profile entry preview
+regressions (missing param → 400, unknown profile → 404, non-integer id →
+graceful 404, unknown entry → 404), `/api/display-profiles` create
+consistency, the `/display-profiles` UI (page renders; API-created profile
+appears in `#userProfilesList`), and the auth gate (anon HTML → 302 login,
+anon API → 401). Profiles are created with uuid-suffixed names and deleted
+by a cleanup fixture because the SQL profile store is NOT reset between runs.
+
+**App bugs exposed and fixed (5th production bug cluster, all in
+`app/api/display.py`):**
+
+5a. **Stored-profile entry preview 404'd for EVERY API-created profile —
+   two disconnected profile stores.** `GET
+   /api/display-profiles/entries/<id>/preview?profile_id=…` resolved profiles
+   via `CSSMappingService.get_profile` — a JSON-file store that is explicitly
+   a "placeholder implementation for test compatibility"
+   (`css_mapping_service.py:3-5`) and that **no API endpoint ever writes to**
+   (both create endpoints delegate to `DisplayProfileService`, which writes
+   the `display_profiles` SQL table). The documented "preview an entry with
+   a stored profile" flow was therefore dead end-to-end. Fixed with a DB
+   fallback: file-store miss → `int(profile_id)` → `DisplayProfileService`
+   lookup → 404 only when both stores miss.
+5b. **`POST /api/display-profiles` 500'd on duplicate names and non-JSON
+   bodies.** The handler used `request.json` (raises on missing content type)
+   and let the service's duplicate-name `ValueError` propagate. Fixed to
+   match the `/api/profiles` twin's contract: `get_json(silent=True)` +
+   `400 Request body is required` + `try/except ValueError → 400`.
+5c. **Unknown entry in the stored-profile preview 500'd instead of 404.**
+   `DictionaryService.get_entry` RAISES `NotFoundError` for missing entries
+   (it never returns None); the `if not entry` guard was unreachable and the
+   broad `except Exception` returned a generic 500 — contradicting the
+   endpoint's own swagger ("404: Entry or profile not found"). Fixed by
+   catching `NotFoundError` → `404 {"error": "Entry not found"}`.
+
+Observations (no code change): the API surface is duplicated —
+`/api/profiles` (int ids, DB) vs `/api/display-profiles` (swagger documents
+string profile_ids; stale). `api_response_handler` wraps bare payload
+returns as `{'success': True, 'data': …}` (tests must read `data.id`).
+`CSSMappingService`'s file-store CRUD is dead code (`_save_profiles` calls
+`profile.dict()`, which the SQLAlchemy model does not have); only its
+`render_entry` is real and it is shared with the HTML/Markdown exporters —
+which is why the export flows still work.
+
+Regression check: `pytest tests/unit tests/integration -k "display or
+profile"` → 252 passed, 2 skipped, 0 failed after the `display.py` changes.

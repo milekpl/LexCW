@@ -74,16 +74,25 @@ def create_profile():
         description: Invalid request data
     """
     service = DisplayProfileService()
-    data = request.json
-    profile = service.create_profile(
-        name=data.get('name') or data.get('profile_name', 'Unnamed Profile'),
-        description=data.get('description'),
-        elements=data.get('elements', []),
-        custom_css=data.get('custom_css'),
-        show_subentries=data.get('show_subentries', False),
-        number_senses=data.get('number_senses', True),
-        number_senses_if_multiple=data.get('number_senses_if_multiple', False)
-    )
+    # Bug fix (e2e proposal #10): match the /api/profiles twin's error
+    # contract — a missing/empty body and a duplicate name used to crash with
+    # a 500 (request.json raises on non-JSON bodies; ValueError propagated
+    # uncaught).
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "Request body is required"}), 400
+    try:
+        profile = service.create_profile(
+            name=data.get('name') or data.get('profile_name', 'Unnamed Profile'),
+            description=data.get('description'),
+            elements=data.get('elements', []),
+            custom_css=data.get('custom_css'),
+            show_subentries=data.get('show_subentries', False),
+            number_senses=data.get('number_senses', True),
+            number_senses_if_multiple=data.get('number_senses_if_multiple', False)
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     return jsonify(profile.to_dict()), 201
 
 @display_bp.route("/<string:profile_id>", methods=["GET"])
@@ -384,16 +393,38 @@ def preview_entry(entry_id: str):
     # space-containing GUIDs.
     service = current_app.injector.get(CSSMappingService)
 
-    # Get the profile
+    # Get the profile.
+    # Bug fix (e2e proposal #10): the CSSMappingService store is a JSON-file
+    # placeholder that no API endpoint ever writes to — profiles are created
+    # in the DATABASE by both create endpoints (DisplayProfileService). A
+    # lookup against the empty file store therefore 404'd for every real
+    # profile, making the documented "preview an entry with a stored profile"
+    # flow dead. Fall back to the DB (integer profile ids) before giving up.
     profile = service.get_profile(profile_id)
+    if profile is None:
+        try:
+            from app.services.display_profile_service import DisplayProfileService
+
+            profile = DisplayProfileService().get_profile(int(profile_id))
+        except (TypeError, ValueError):
+            profile = None
     if not profile:
         return jsonify({"error": "Profile not found"}), 404
 
     # Get the entry XML from the dictionary service
     dict_service = current_app.injector.get(DictionaryService)
     try:
-        # Get the entry object first
-        entry = dict_service.get_entry(entry_id)
+        # Get the entry object first.
+        # Bug fix (e2e proposal #10): get_entry RAISES NotFoundError for
+        # missing entries (it never returns None), and the broad except below
+        # turned that into a 500 — contradicting this endpoint's own swagger
+        # ("404: Entry or profile not found"). Surface the documented 404.
+        from app.utils.exceptions import NotFoundError
+
+        try:
+            entry = dict_service.get_entry(entry_id)
+        except NotFoundError:
+            return jsonify({"error": "Entry not found"}), 404
         if not entry:
             return jsonify({"error": "Entry not found"}), 404
 
