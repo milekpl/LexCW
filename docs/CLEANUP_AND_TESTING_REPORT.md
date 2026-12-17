@@ -607,3 +607,47 @@ suite green with **0** fail sidecars before and after.
 **Usage:** `pytest tests/unit -n 8 --dist loadscope` (unit suite is mock-isolated
 and now parallel-safe). Integration/e2e suites stay serial (shared gold BaseX DB
 and per-test purge fixtures).
+
+---
+
+## Round 5 — item 6 destructive cleanup execution (verified)
+
+**Deleted (~1.9 GB of test artifacts; all untracked/ignored or committed as deletions):**
+
+| Path | Size | Why safe |
+|------|------|----------|
+| `instance/backups/test_*` (6,571 `test_db_backup_*` + ~2,700 `test_*_backup_*` incl. `.lift.media/` dirs) | 1.8 GB | Backups of *test* BaseX DBs from a year of test runs (2025-12-19 → 2026-12-17), polluting the production backup dir because `BaseXBackupManager` defaults to CWD-relative `instance/backups` |
+| `tests/instance/exports/` (317 files) | 106 MB | Stale test export artifacts (June 2025), regenerable |
+| `tests/e2e/logs/` (6 tracked files deleted+committed; rest untracked) | 6.5 MB | Old e2e run logs/failure artifacts |
+| `instance/tmp6_23jx_d.tmp`, `instance/operation_history_test.json` | 8 KB | Test-run artifacts in the live instance dir |
+
+Backup dir after cleanup: **1,469 entries / 267 MB** — remaining: 1,365
+`dictionary_backup_*` (real production backups, kept), 8 `media_db_backup_*`,
+24 `dictionary_test_*_backup_*` (small, kept).
+
+**Kept deliberately:**
+- `tests/e2e/test_data/large_files/` (117 MB) — still referenced by surviving
+  `test_large_file_crud.py` tests (`LARGE_TEST_FILES_DIR`, skip-if-missing).
+- `instance/exports/` (752 MB, 387 files, oldest 2025-06-27, 4 files tracked) —
+  app export dir; user data, needs owner decision.
+- `byt5_ipa_model/` (3.4 GB) — referenced as repo-checkout fallback by
+  `app/services/ipa_byt5_service.py:85`; `checkpoint-4852/` (1.2 GB) is a
+  training-resume artifact; `ipa_byt5_seh-fonipa/` (2.3 GB) is **md5-identical**
+  to the canonical `instance/ipa_models/ipa_byt5_seh-fonipa` (redundant copy).
+  Needs owner decision.
+- `sample_3/` (116 MB, untracked, zero code references; one LIFT dump) — owner decision.
+- `node_modules/` (jest), tracked sample dirs (`sample_2`, `minimal`,
+  `sample-list`, `sample-lift-file`, `basex`, `tools`, `config`).
+
+**Root-cause fixes proposed (not yet applied — behavior changes):**
+1. `BaseXBackupManager.__init__(backup_directory="instance/backups")`
+   (`app/services/basex_backup_manager.py:31`) is **CWD-relative** — the same
+   anti-pattern as the IPA split-brain fixed in round 2. Resolve from
+   `current_app.instance_path` when inside an app context.
+2. No backup **retention policy** — `dictionary_backup_*` grows unbounded
+   (1,365 files/year); suggest a prune script + periodic retention.
+3. Testing config does not redirect the instance path to `tests/instance`, so
+   test runs write backups/exports into the production `instance/`.
+4. Backup filename timestamps have **1-second resolution** — concurrent backups
+   of the same DB collide on `.part` (root cause of the round-4 xdist flake;
+   now also prevented by the unit-test no-op fixture).
