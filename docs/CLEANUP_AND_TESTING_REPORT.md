@@ -1008,3 +1008,56 @@ which is why the export flows still work.
 
 Regression check: `pytest tests/unit tests/integration -k "display or
 profile"` → 252 passed, 2 skipped, 0 failed after the `display.py` changes.
+
+## Round 13 — e2e proposals #11 + #12: setup wizard, help & docs (COMMITTED)
+
+New file `tests/e2e/test_setup_wizard_e2e.py` — **15 tests, 15/15 pass in
+~8.5s**. Proposal #12 was specified as "fold into smoke test (optional)",
+so the `/help` + `/docs` smoke checks live in the same file. Coverage:
+
+- **Wizard UI** — `/setup` renders with the project-name input pre-filled
+  from the current project; completing the wizard (Save settings, ranges
+  unchecked) redirects to the dashboard `/`; "Skip and continue" lands on
+  `/`. The completing test pins the first `ProjectSettings` row via a
+  snapshot/restore fixture, because the wizard **renames and overwrites**
+  that row (`ConfigManager.update_current_settings`,
+  app/config_manager.py:76) and later tests expect the seeded 'Test Project'.
+- **Wizard API** — anonymous `POST /api/setup` → 401 (auth gate), anonymous
+  `GET /setup` → 302 login; admin with empty body → 201
+  `{'success': True}` **and the documented defaults actually persist** (first
+  row renamed to 'Default Project', source language 'en' — verified through
+  an app-context read); explicit values keep the project name; repeated runs
+  are idempotent; `install_recommended_ranges: true` → 201 (ranges land in
+  the per-test BaseX DB, restored by the autouse `test_database` fixture).
+- **Help/docs** — `/help` renders (contains LIFT documentation); anonymous
+  → 302 login. `GET /docs/CLEANUP_AND_TESTING_REPORT.md` serves real
+  markdown (`text/markdown`, correct first line); unknown `.md` → 404;
+  non-`.md` suffix → 404; **URL-encoded path traversal**
+  (`/docs/..%2f..%2fREADME.md`) → 404 and the repo-root README must not
+  leak — a regression test for the `startswith(docs_root)` guard in
+  `docs_page` (app/views.py), which the docstring already claims.
+
+**App bugs exposed and fixed (6th production bug cluster):**
+
+6a. **`/setup` 500'd for EVERY user** — `setup.html:14` referenced
+`current_app`, which is not available in the Jinja template context
+(`jinja2.exceptions.UndefinedError: 'current_app' is undefined`). The
+initial-setup wizard was completely unusable. Fixed by passing the first
+project's name explicitly from `setup_wizard()` (which also fixes a second
+latent problem: `PROJECT_SETTINGS` is a list of `settings_json` dicts
+(app/__init__.py:730) that doesn't even carry `project_name`, so the old
+expression could never have prefilled correctly).
+6b. **Latent `current_app` misuse in `entry_form.html:108-109`** — the
+`source_lang`/`target_lang` sets began with `if current_app and …`; an
+undefined `current_app` is falsy in Jinja, so the condition silently fell
+through to `'en'` every time (no crash, but project languages were never
+read), and the expressions treated `PROJECT_SETTINGS` as an object instead
+of a list of dicts. Rewritten to read `config.PROJECT_SETTINGS[0]`
+defensively with the same `'en'` fallback.
+
+Regression check: `pytest tests/unit tests/integration -k "entry_form or
+setup or wizard or help or docs"` → 81 passed, 3 skipped. The only 2
+failures (`test_ui_enhancements.py::TestJavaScriptFileUploadHandlers`)
+are **pre-existing** (reproduced with all changes stashed): they assert
+`.upload-audio-btn` / generate handlers inside `entry-form.js` that the
+file no longer contains — stale test debt, unrelated to this round.

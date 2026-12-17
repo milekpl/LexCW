@@ -105,8 +105,14 @@
 </div>
 {% endif %}
 
-{% set source_lang = current_app.config.PROJECT_SETTINGS.source_language.code if current_app and current_app.config.PROJECT_SETTINGS and current_app.config.PROJECT_SETTINGS.source_language else 'en' %}
-{% set target_lang = current_app.config.PROJECT_SETTINGS.target_language.code if current_app and current_app.config.PROJECT_SETTINGS and current_app.config.PROJECT_SETTINGS.target_language else 'en' %}
+{#- Bug fix (e2e proposal #11): these referenced `current_app` (undefined in  -#
+{#- Jinja context → the whole condition silently fell back to 'en') and     -#
+{#- treated PROJECT_SETTINGS as an object, but it is a list of settings_json-#
+{#- dicts (app/__init__.py:730). Read the first entry defensively instead. -#}
+{% set _ps = config.get('PROJECT_SETTINGS') or [] %}
+{% set _first_settings = _ps[0] if _ps else {} %}
+{% set source_lang = (_first_settings.get('source_language') or {}).get('code', 'en') if _first_settings.get('source_language') else 'en' %}
+{% set target_lang = (_first_settings.get('target_language') or {}).get('code', 'en') if _first_settings.get('target_language') else 'en' %}
 <form id="entry-form" method="post" data-source-language="{{ source_lang }}" data-target-language="{{ target_lang }}" data-entry-modified="{{ entry.date_modified if entry.date_modified else '' }}" novalidate>
     {% if entry.id %}
         <input type="hidden" name="id" value="{{ entry.id }}">

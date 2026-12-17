@@ -11,7 +11,7 @@
         <form id="setup-form">
             <div class="mb-3">
                 <label class="form-label">Project Name</label>
-                <input class="form-control" id="project_name" value="{{ current_app.config.get('PROJECT_SETTINGS')[0].get('project_name') if current_app.config.get('PROJECT_SETTINGS') else 'Default Project' }}">
+                <input class="form-control" id="project_name" value="{{ project_name or 'Default Project' }}">
             </div>
             <div class="mb-3">
                 <label class="form-label">Source Language (vernacular)</label>

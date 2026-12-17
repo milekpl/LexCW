@@ -2062,7 +2062,21 @@ def ranges_editor():
 @main_bp.route('/setup', methods=['GET'])
 def setup_wizard():
     """Render the initial setup wizard page."""
-    return render_template('setup.html')
+    # Bug fix (e2e proposal #11): setup.html referenced `current_app`, which
+    # is NOT available in the Jinja template context, so /setup raised
+    # UndefinedError and 500'd for every user. PROJECT_SETTINGS is a list of
+    # settings_json dicts (app/__init__.py:730) that doesn't even carry
+    # project_name — pass the first project's name explicitly instead.
+    project_name = None
+    try:
+        from app.models.project_settings import ProjectSettings
+
+        settings = ProjectSettings.query.first()
+        if settings:
+            project_name = settings.project_name
+    except Exception:  # pragma: no cover - DB unavailable during bootstrap
+        project_name = None
+    return render_template('setup.html', project_name=project_name or 'Default Project')
 
 
 @main_bp.route("/activity-log")
