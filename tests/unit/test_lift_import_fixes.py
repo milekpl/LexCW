@@ -21,6 +21,30 @@ class TestLIFTImportFixes:
             service = DictionaryService(db_connector=mock_connector.return_value)
             return service
 
+    def test_find_ranges_file_skips_non_xml_junk(self, mock_service, tmp_path):
+        """Strategy 3b must not hijack files that merely contain 'ranges' in
+        their name (regression: a stray /tmp/probe_ranges_seed.py once broke
+        every import whose LIFT was staged into the shared temp directory —
+        BaseX failed parsing the .py as XML and the import aborted)."""
+        lift = tmp_path / "data.lift"
+        lift.write_text('<?xml version="1.0"?><lift version="0.13"></lift>')
+        junk = tmp_path / "junk_ranges.py"
+        junk.write_text("print('not xml')")
+
+        found = mock_service.find_ranges_file(str(lift))
+        # Either None or the config fallback — never the junk file.
+        assert found is None or os.path.basename(found) != junk.name
+
+    def test_find_ranges_file_finds_ranges_xml(self, mock_service, tmp_path):
+        """Strategy 3b still finds legitimate ranges-named XML sidecars."""
+        lift = tmp_path / "data.lift"
+        lift.write_text('<?xml version="1.0"?><lift version="0.13"></lift>')
+        ranges = tmp_path / "ranges.xml"
+        ranges.write_text("<lift-ranges/>")
+
+        found = mock_service.find_ranges_file(str(lift))
+        assert found == str(ranges)
+
     def test_find_ranges_file_simple(self, mock_service):
         """Test simple range file discovery."""
         # Create temporary LIFT file

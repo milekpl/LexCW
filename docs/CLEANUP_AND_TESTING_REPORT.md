@@ -696,3 +696,67 @@ explicit-app / testing-redirect (+prod tree not created) / E2E exemption /
 manager defaults / filename-pattern + `.part`-cleanup regression.
 Verification: unit pair 41/41; `tests/integration/test_backup_api.py` 17/17;
 full unit suite with xdist `-n 8`: **2515 passed, 6 skipped, 56.4s**.
+
+### Round 7 — E2E coverage proposals #1–#3 + three app bugs found and fixed
+
+**Proposal #1 — merge/split e2e** (`tests/e2e/test_merge_split_e2e.py`, commit
+`3f550a31`, 12 tests): split moves senses & preserves content, merge full/partial
+(source deleted when empty), sense-merge strategies, validation 400s, unknown 404s,
+operation history + transfer records. 12/12 pass (~27 s).
+
+**Proposal #2 — auth registration/password-reset e2e**
+(`tests/e2e/test_auth_registration_reset_e2e.py`, commit `0435b132`, 10 tests):
+register auto-login, mismatched confirm, weak password, duplicate username,
+change-password round trip, forgot-password anti-enumeration (identical flash for
+unknown+known email), reset completion, single-use token (replay rejected), weak
+reset password rejected. Reset token is read from the `User.reset_token` DB column
+(no SMTP in tests). **App bug found:** `GET /auth/change-password` 500'd —
+template `auth/change_password.html` never existed in git history; created it
+modeled on `reset_password.html`.
+
+**Proposal #3 — import pipelines e2e** (`tests/e2e/test_import_pipelines_e2e.py`,
+11 tests): LIFT merge via UI + ranges sidecar visible via `GET /api/ranges` +
+wrong-extension danger flash + empty-submit guard; LIFT replace admin-gate
+(non-admin overwrite refused, gold DB intact) + admin replace via settings API
+(safety backup on disk, old entry 404, new entry live); CSV import missing-mapping
+flash + happy path (mapping created via service, entries imported); smoke loads of
+`/import/list-xml`, `/import/shoebox`, `/import/mappings`.
+
+**App bugs exposed by the new e2e coverage (all fixed):**
+
+1. **Silent scalar-relationship degradation (systemic, SQLAlchemy 2.0.45).** With
+   `from __future__ import annotations` + `__allow_unmapped__ = True` + an
+   UNQUOTED `List[Class]` annotation on a relationship attribute, the one-to-many
+   silently configures as `uselist=False` (scalar): the attribute reads as `None`
+   instead of `[]` and `.append()` raises `AttributeError`. Isolated repro matrix:
+   quoted `List["Class"]` or no annotation → `uselist=True`. Registry-wide audit:
+   exactly 3 degraded relationships — `ImportMapping.field_mappings`,
+   `ImportMapping.language_mappings`, `Workset.entries` (`pos_mappings` was healthy:
+   its annotation was already quoted). Impact: `ImportMappingService.create()`
+   crashed → `/import/mappings/new` 500 for every user;
+   `workset_service.py:381` `enumerate(workset.entries)` TypeError;
+   `import_mappings.html:40` `m.field_mappings|length` crash. Fix: quoted the
+   forward refs in `app/models/import_mapping.py` + `app/models/workset_models.py`
+   with regression-prevention comments. Guard:
+   `tests/unit/test_annotation_relationship_regression.py` (9 tests).
+
+2. **Ranges-sidecar hijack (data-integrity vector).** `find_ranges_file` strategy
+   3b accepted ANY staged /tmp file whose name contained "ranges" — a non-LIFT
+   file hijacked the replace import → BaseX prolog parse error → the replace flow
+   had already DROPPED the database, and post-drop ranges failures leave the DB
+   half-replaced with no automatic restore from the A3 safety backup (backup
+   exists; restore is manual). Filter tightened to `*.lift-ranges` or
+   `*.xml` containing "ranges" (`app/services/dictionary_service.py`). Regression
+   tests: `tests/unit/test_lift_import_fixes.py` (+2). **Open recommendation:**
+   auto-restore from the safety backup on post-drop failure (owner decision —
+   behavior change).
+
+3. **NULL-description template crash.** `import_mappings.html:41` had
+   `{{ m.description|truncate(60) or '' }}` — the fallback applies AFTER the
+   filter, so `len(None)` → TypeError → `/import/mappings` 500 for any mapping
+   with a NULL description. Fixed to `{{ (m.description or '')|truncate(60) }}`.
+   Grep-verified as the only instance of this pattern in all templates.
+
+**Verification:** import-pipelines e2e **11/11** (17.7 s); regression pair
+(annotation + lift-import fixes + workset) **60 passed / 1 skipped**; full unit
+suite xdist: **2526 passed, 6 skipped, 59.5 s**.
