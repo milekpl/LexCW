@@ -17,6 +17,7 @@ from pathlib import Path
 from app.database.basex_connector import BaseXConnector
 from app.models.backup_models import Backup, OperationHistory
 from app.utils.exceptions import DatabaseError, ValidationError
+from app.utils.instance_paths import resolve_instance_subdir
 
 
 class BaseXBackupManager:
@@ -28,20 +29,27 @@ class BaseXBackupManager:
     to create LIFT XML backups of the database.
     """
 
-    def __init__(self, basex_connector: BaseXConnector, config_manager=None, backup_directory: str = "instance/backups"):
+    def __init__(self, basex_connector: BaseXConnector, config_manager=None, backup_directory: Optional[str] = None):
         """
         Initialize the BaseX backup manager.
 
         Args:
             basex_connector: BaseXConnector instance for database operations
             config_manager: Optional config manager instance
-            backup_directory: Directory to store backup files
+            backup_directory: Directory to store backup files. Defaults to the
+                app's instance backups directory (TESTING runs redirect to
+                tests/instance); falls back to CWD-relative instance/backups
+                when no app context is available.
         """
         self.basex_connector = basex_connector
         self.config_manager = config_manager
         self.logger = logging.getLogger(__name__)
         
-        # Validate and set backup directory
+        # Resolve and validate backup directory. The default used to be the
+        # CWD-relative "instance/backups", which silently wrote into the wrong
+        # tree whenever the process started outside the repo root.
+        if backup_directory is None:
+            backup_directory = str(resolve_instance_subdir("backups"))
         validated_backup_dir = self._validate_backup_directory(backup_directory)
         self.backup_directory = Path(validated_backup_dir)
         
@@ -288,6 +296,11 @@ class BaseXBackupManager:
         filepath = self.backup_directory / filename
         # Track whether a backup file was actually created/found in any of the codepaths
         file_found = False
+        # A6b: unique per-attempt temp name. Two concurrent backups of the same
+        # database in the same second share the final filename; with a shared
+        # ".part" name one process's failure cleanup would unlink the other's
+        # in-flight temp file (observed as os.replace ENOENT under xdist).
+        active_part_path = None
 
         try:
             self.logger.info(f"Creating backup using query approach for database: {db_name}")
@@ -364,7 +377,8 @@ class BaseXBackupManager:
                     # A6: atomic write — build the file at *.part and only move
                     # it into place once complete, so a crash mid-write can
                     # never leave a truncated "backup" at the final path.
-                    part_path = filepath.with_name(filepath.name + '.part')
+                    part_path = filepath.with_name(f"{filepath.name}.{uuid.uuid4().hex[:8]}.part")
+                    active_part_path = part_path
                     part_path.write_text(
                         '<lift version="0.13">' + "".join(pieces) + "</lift>",
                         encoding="utf-8",
@@ -383,7 +397,8 @@ class BaseXBackupManager:
                 # Content was retrieved successfully via query
                 # A6: atomic write via *.part + os.replace (see export path).
                 filepath.parent.mkdir(parents=True, exist_ok=True)
-                part_path = filepath.with_name(filepath.name + '.part')
+                part_path = filepath.with_name(f"{filepath.name}.{uuid.uuid4().hex[:8]}.part")
+                active_part_path = part_path
                 with open(part_path, 'w', encoding='utf-8') as f:
                     f.write(db_content)
                     f.flush()
@@ -447,11 +462,12 @@ class BaseXBackupManager:
             self.logger.error(error_msg)
 
             # A6: remove any partial file so a truncated backup can never be
-            # picked up by list_backups / restore.
+            # picked up by list_backups / restore. Only THIS attempt's temp
+            # file — never a guessed or globbed name, which could delete a
+            # concurrent backup's in-flight temp file.
             try:
-                part_path = filepath.with_name(filepath.name + '.part')
-                if part_path.exists():
-                    part_path.unlink()
+                if active_part_path is not None and active_part_path.exists():
+                    active_part_path.unlink()
             except OSError:
                 pass
 

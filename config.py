@@ -117,9 +117,6 @@ class Config:
     OPENAI_API_KEY = os.environ.get('OPENAI_API_KEY')
     LLM_MODEL = os.environ.get('LLM_MODEL') or 'gpt-4'
     
-    # Export configuration
-    EXPORT_PATH = os.environ.get('EXPORT_PATH') or 'instance/exports'
-
     # Lucene Corpus Service configuration
     LUCENE_CORPUS_URL = os.environ.get('LUCENE_CORPUS_URL') or 'http://localhost:8082'
     

@@ -679,9 +679,13 @@ def create_app(config_name=None):
         from app.services.basex_backup_manager import BaseXBackupManager
         from app.services.backup_scheduler import BackupScheduler
 
+        # Resolve through the shared helper so TESTING runs redirect to
+        # tests/instance/backups instead of polluting the production tree.
+        from app.utils.instance_paths import resolve_instance_subdir
+
         backup_manager = BaseXBackupManager(
             basex_connector,
-            backup_directory=os.path.join(app.instance_path, "backups"),
+            backup_directory=str(resolve_instance_subdir("backups", app=app)),
         )
         backup_scheduler = BackupScheduler(backup_manager, app=app)
 

@@ -651,3 +651,48 @@ Backup dir after cleanup: **1,469 entries / 267 MB** — remaining: 1,365
 4. Backup filename timestamps have **1-second resolution** — concurrent backups
    of the same DB collide on `.part` (root cause of the round-4 xdist flake;
    now also prevented by the unit-test no-op fixture).
+
+### Round 6 — applied (backup/export accumulation + root-cause fixes)
+
+Approved by owner 2026-12-17 ("exports are test accumulation; we don't need the
+checkpoint nor the model copy; the sample was used to check parsing, keep it just
+for testing. Change the behavior as suggested.").
+
+**Deletions (~4.3 GB):**
+- `instance/exports/` (752 MB, 387 files incl. 4 tracked kindle_export files) — test accumulation; `sample_3/` kept per owner.
+- `byt5_ipa_model/checkpoint-4852/` (1.2 GB) — training-resume artifact, no longer needed.
+- `byt5_ipa_model/ipa_byt5_seh-fonipa/` (2.3 GB) — md5-identical duplicate of the canonical `instance/ipa_models/` copy.
+- Tree 16 GB → 11 GB.
+
+**Code fixes (the four root causes from the proposal above):**
+1. **Instance-path split-brain** — new `app/utils/instance_paths.py`
+   (`resolve_instance_subdir(sub, app=None)`): resolves from `current_app.instance_path`
+   inside an app context, falls back to CWD-relative `instance/<sub>` for scripts.
+   Under `TESTING` (and not `E2E_TESTING`) it redirects to `<repo>/tests/instance/<sub>`,
+   so test runs can no longer write backups/exports into the production tree.
+2. **`BaseXBackupManager` default directory** (`app/services/basex_backup_manager.py:44-56`)
+   now resolves via the helper (was CWD-relative `"instance/backups"` — the production
+   leak source used by `dictionary_service.py:4662`); `app/__init__.py:682` passes
+   `resolve_instance_subdir("backups", app=app)` explicitly.
+3. **Export API defaults** (`app/api/export.py:83,125`) use
+   `resolve_instance_subdir("exports")` instead of CWD-relative defaults.
+   Dead `EXPORT_PATH` config key removed (`config.py`).
+4. **Unique `.part` temp names** (`app/services/basex_backup_manager.py`) —
+   `f"{filepath.name}.{uuid4().hex[:8]}.part"` per attempt; the except-cleanup now
+   removes only the path this attempt actually created (was a deterministic name →
+   `FileNotFoundError` masking the real error under xdist, round-4 flake root cause).
+   Final filename pattern `{db}_backup_{ts}.lift` unchanged (`get_backup_by_id`
+   timestamp inference depends on it).
+
+**Retention tooling** — new `scripts/prune_backups.py`: directory-wide age-based
+prune, dry-run by default (`--apply` to delete), `--keep-last N` per database,
+`--older-than-days`, `--recent-seconds` in-flight guard, sidecar-aware
+(`.meta.json`, `.lift.media/`, `*.part`). Complements the existing per-DB
+`BaseXBackupManager.cleanup_old_backups()`. Dry-run verified on the live tree:
+161/212 deletable under `--keep-last 5 --older-than-days 30` (18.6 MB).
+
+**Tests** — new `tests/unit/test_instance_paths.py` (10 tests): resolver fallback /
+explicit-app / testing-redirect (+prod tree not created) / E2E exemption /
+manager defaults / filename-pattern + `.part`-cleanup regression.
+Verification: unit pair 41/41; `tests/integration/test_backup_api.py` 17/17;
+full unit suite with xdist `-n 8`: **2515 passed, 6 skipped, 56.4s**.

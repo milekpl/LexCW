@@ -80,7 +80,9 @@ def export_html():
     """
     try:
         data = request.get_json() or {}
-        output_path = data.get('output_path', 'instance/exports')
+        from app.utils.instance_paths import resolve_instance_subdir
+
+        output_path = data.get('output_path') or str(resolve_instance_subdir('exports'))
         title = data.get('title', 'Dictionary')
         profile_id = data.get('profile_id')
 
@@ -122,7 +124,9 @@ def export_markdown():
     """
     try:
         data = request.get_json() or {}
-        output_path = data.get('output_path', 'instance/exports')
+        from app.utils.instance_paths import resolve_instance_subdir
+
+        output_path = data.get('output_path') or str(resolve_instance_subdir('exports'))
         title = data.get('title', 'Dictionary')
         profile_id = data.get('profile_id')
 
