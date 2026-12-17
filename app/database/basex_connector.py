@@ -150,8 +150,15 @@ class BaseXConnector:
         self._semaphore.release()
 
     def _discard(self, conn: _BaseXConnection) -> None:
-        conn.close()
-        self._semaphore.release()
+        # close() on a dead socket can itself raise; the pool slot must be
+        # returned either way, otherwise repeated failures permanently leak
+        # permits until the pool "exhausts".
+        try:
+            conn.close()
+        except Exception:
+            self.logger.debug("Error closing discarded connection", exc_info=True)
+        finally:
+            self._semaphore.release()
 
     def _run_with_retry(self, operation, error_context: str, max_attempts: int = 3):
         """Run *operation(conn)* with automatic retry on IOError/OSError.
@@ -218,21 +225,33 @@ class BaseXConnector:
             raise DatabaseError(f"Connection failed: {e}")
 
     def disconnect(self) -> None:
-        """Close all pooled connections and release semaphore slots."""
+        """Close all pooled (idle) connections.
+
+        Permit accounting: idle connections already returned their semaphore
+        slot in _release(), so NOTHING is released here. Releasing again would
+        over-release the BoundedSemaphore; worse, when another thread holds a
+        slot the extra release silently succeeds (value returns to full) and
+        the unrelated in-flight request's _release() then raises
+        RuntimeError('Semaphore released too many times') — the sporadic
+        'Failed to retrieve entry' / ERR_ABORTED e2e failures. disconnect() is
+        also reachable from __del__, i.e. at arbitrary GC time.
+        """
         n = 0
         while True:
             try:
                 conn = self._pool.get_nowait()
-                conn.close()
                 n += 1
+                try:
+                    conn.close()
+                except Exception:
+                    self.logger.debug(
+                        "Error closing pooled connection during disconnect",
+                        exc_info=True,
+                    )
             except queue.Empty:
                 break
-        for _ in range(n):
-            try:
-                self._semaphore.release()
-            except ValueError:
-                break
         self._created = 0
+        self.logger.debug(f"disconnect: closed {n} pooled connection(s)")
 
     def is_connected(self) -> bool:
         """Check if we have a live connection WITHOUT creating a new one."""
@@ -334,6 +353,11 @@ class BaseXConnector:
                 if isinstance(e, (IOError, OSError)) or "Broken pipe" in err_str or "Connection reset" in err_str:
                     self.logger.warning("Connection lost, discarding...")
                     self._discard(conn)
+                    # Detach the discarded connection: if the re-acquire below
+                    # fails, the outer finally must NOT release it again
+                    # (double release → BoundedSemaphore RuntimeError that can
+                    # land on an unrelated in-flight request).
+                    conn = None
                     conn = self._acquire()
                     if target_db:
                         conn.ensure_db(target_db)
@@ -349,7 +373,8 @@ class BaseXConnector:
                     except Exception:
                         pass
         finally:
-            self._release(conn)
+            if conn is not None:
+                self._release(conn)
 
     def execute_lift_query(self, query: str, has_namespace: bool = False, db_name: str = None) -> str:
         if not query.strip().startswith('xquery'):

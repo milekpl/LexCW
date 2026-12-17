@@ -56,7 +56,9 @@ def create_entry_via_api(base_url: str, headword: str, definition: str = "Test d
 def create_entry_with_variant_via_api(base_url: str, headword: str, variant_entry_id: str, definition: str = "Test definition") -> Dict[str, Any]:
     """Create an entry with a variant relation via API.
 
-    Uses the component-lexeme relation type for variants.
+    Uses the ``_component-lexeme`` relation type with a ``variant-type`` trait —
+    the shape the app's view layer recognizes (Entry.get_variant_relations
+    filters on the ``variant-type`` trait, not on the relation type).
     """
     search = search_entry(base_url, headword)
     if search.get('entries') and len(search['entries']) > 0:
@@ -72,8 +74,9 @@ def create_entry_with_variant_via_api(base_url: str, headword: str, variant_entr
         "lexical_unit": {"en": headword},
         "senses": [{"definition": {"en": definition}}],
         "relations": [{
-            "type": "complex_lemma-component-lexeme",
-            "ref": variant_entry_id
+            "type": "_component-lexeme",
+            "ref": variant_entry_id,
+            "traits": {"variant-type": "dialectal"}
         }]
     }
     response = requests.post(f"{base_url}/api/entries/", json=data)
@@ -159,7 +162,7 @@ def update_entry_variants_via_api(base_url: str, entry_id: str, variant_refs: li
         data = {
             "lexical_unit": entry.get("lexical_unit", {}),
             "senses": entry.get("senses", []),
-            "relations": [{"type": "complex_lemma-component-lexeme", "ref": ref} for ref in variant_refs]
+            "relations": [{"type": "_component-lexeme", "ref": ref, "traits": {"variant-type": "dialectal"}} for ref in variant_refs]
         }
         print(f"DEBUG: Sending update with variants={variant_refs}")
 
@@ -443,7 +446,7 @@ def test_delete_all_variants(page: Page, app_url: str) -> None:
         "lexical_unit": {"en": main},
         "senses": [{"definition": {"en": "Main"}}],
         "relations": [
-            {"type": "complex_lemma-component-lexeme", "ref": target_id}
+            {"type": "_component-lexeme", "ref": target_id, "traits": {"variant-type": "dialectal"}}
             for target_id in targets
         ]
     }

@@ -87,8 +87,10 @@ class TestBulkOperationsPage:
         # Add a step
         page.click("button:has-text('+ Add Step')")
 
-        # Open the action type dropdown
-        page.select_option("select[data-field='type']", "")
+        # NOTE: no select_option here — the action dropdown is rendered by
+        # renderStepCard() in bulk-editor.js with exactly the 7 action options
+        # (default 'set' preselected) and no value="" placeholder, so selecting
+        # "" can never match and used to time out.
 
         # Verify expected options are available
         action_dropdown = page.locator("select[data-field='type']")

@@ -24,6 +24,8 @@ def create_workset_tables(conn_pool: pool.SimpleConnectionPool):
                         ui_settings JSONB,
                         created_by_user_id INTEGER,
                         description TEXT,
+                        type VARCHAR(50),
+                        pipeline_config JSONB,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     );
@@ -31,6 +33,10 @@ def create_workset_tables(conn_pool: pool.SimpleConnectionPool):
                 cur.execute("ALTER TABLE worksets ADD COLUMN IF NOT EXISTS ui_settings JSONB")
                 cur.execute("ALTER TABLE worksets ADD COLUMN IF NOT EXISTS created_by_user_id INTEGER")
                 cur.execute("ALTER TABLE worksets ADD COLUMN IF NOT EXISTS description TEXT")
+                # Raw-SQL columns used by the pipelines API (app/api/worksets.py):
+                # type marks pipeline templates ('pipeline'); pipeline_config stores steps/conditions.
+                cur.execute("ALTER TABLE worksets ADD COLUMN IF NOT EXISTS type VARCHAR(50)")
+                cur.execute("ALTER TABLE worksets ADD COLUMN IF NOT EXISTS pipeline_config JSONB")
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS workset_entries (
                         id SERIAL PRIMARY KEY,

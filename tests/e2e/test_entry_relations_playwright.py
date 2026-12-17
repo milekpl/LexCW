@@ -435,28 +435,28 @@ def test_entry_complex_components_and_variants_persist_in_correct_sections(
     # Verify the ref input was filled with the variant target ID
     expect(ref_input).to_have_value(variant_id)
 
-    # --- Save the entry via form submission ---
-    # Submit the form by dispatching a submit event, which triggers JavaScript handlers
-    # that perform the actual AJAX submission. This avoids timing issues with clicking
-    # a button that may be off-screen or unstable.
+    # --- Save the entry via a single native form submission ---
+    # requestSubmit() dispatches the submit event to the page's JS handlers
+    # AND triggers the native submission — exactly one navigation. The old
+    # code dispatched a synthetic submit event *and* called requestSubmit,
+    # submitting the form twice: the app created two entries (ids ms apart),
+    # and the duplicate handler's delayed window.location navigation raced
+    # the Act-2 goto below → net::ERR_ABORTED.
     try:
         page.evaluate("""() => {
             const form = document.getElementById('entry-form');
-            if (form) {
-                const event = new Event('submit', { bubbles: true, cancelable: true });
-                form.dispatchEvent(event);
-                if (typeof form.requestSubmit === 'function') {
-                    form.requestSubmit();
-                }
-            }
+            if (form) form.requestSubmit();
         }""")
-        page.wait_for_load_state('load', timeout=10000)
-    except Exception as e:
+        # Wait for the save navigation to actually start/complete so the next
+        # page.goto doesn't race it (net::ERR_ABORTED) — same doctrine as
+        # create_simple_entry above.
+        try:
+            page.wait_for_url("**/entries/**status=saved*", timeout=10000)
+        except Exception:
+            page.wait_for_load_state('load', timeout=10000)
+    except Exception:
         # If form submission fails, still try to find the entry via search as a fallback
         pass
-
-    # Wait for navigation or success indicator – assume redirect back to entries list or view
-    page.wait_for_load_state('load')
 
     # --- Verify via API that C exists and capture its id (may be auto-generated) ---
     # If server overwrote id, we still expect `complexEntryId` or some entry
