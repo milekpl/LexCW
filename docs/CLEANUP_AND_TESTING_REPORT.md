@@ -1061,3 +1061,96 @@ failures (`test_ui_enhancements.py::TestJavaScriptFileUploadHandlers`)
 are **pre-existing** (reproduced with all changes stashed): they assert
 `.upload-audio-btn` / generate handlers inside `entry-form.js` that the
 file no longer contains — stale test debt, unrelated to this round.
+
+## Round 14 — final e2e verification: BaseX pool semaphore over-release (root cause of the sporadic e2e failures) + test fixes (COMMITTED cd6f929b)
+
+**Root cause of the non-deterministic e2e failures** (`Semaphore released
+too many times` → `DatabaseError` → Playwright `net::ERR_ABORTED` /
+failed XHR assertions; present in the pre-fix full-suite runs, absent from
+the old baseline): `BaseXConnector.disconnect()`
+(app/database/basex_connector.py) closed *n* idle pooled connections and
+then released *n* semaphore slots a **second** time. Idle connections
+already returned their slot in `_release()`, so every `disconnect()`
+over-released the `BoundedSemaphore(pool_size)`. Two failure modes:
+
+- When no thread held a slot, the first extra `release()` raised
+  `RuntimeError('Semaphore released too many times')` — the old code only
+  caught `ValueError`, so it propagated out of `disconnect()`, which is
+  reachable from `__del__` (GC at arbitrary time), `__exit__`, and ~10
+  `dictionary_service` call sites (one of them inside a `finally`, where it
+  masked the original exception).
+- When another thread **did** hold a slot, the spurious release silently
+  succeeded (value returned to full) and the innocent in-flight request's
+  own `_release()` then raised — the 500s seen at
+  `dictionary_service.py:1019` (`get_entry`), `:6365`
+  (`get_entry_for_editing`) and `views.py:407`, surfacing in the browser as
+  aborted navigations. This explained why the same test passed in the old
+  baseline and failed later: it is a race, not a regression.
+
+**Fixes (all in `app/database/basex_connector.py`):**
+
+- `disconnect()` now only closes idle connections; it releases no permits
+  (docstring explains the accounting).
+- `execute_query()` connection-loss branch: the discarded connection is
+  detached (`conn = None`) before the re-acquire, and the outer `finally`
+  is guarded (`if conn is not None`) — previously a failing re-acquire
+  caused the finally to double-release the already-discarded conn.
+- `_discard()` returns the pool slot in a `finally`, so a `close()` that
+  raises on a dead socket can no longer leak a permit (repeat leaks would
+  have produced bogus "pool exhausted" errors).
+
+**Regression tests:** `tests/unit/test_basex_pool_accounting.py` — 7 tests
+exercising the **real** `BoundedSemaphore` accounting (only
+`_make_connection` is mocked): disconnect with idle pool doesn't
+over-release and the connector stays usable; disconnect with a checked-out
+conn is safe for the holder; disconnect survives close errors; discard
+returns the slot even when `close()` raises; `execute_query` conn-loss with
+failing re-acquire raises the real `DatabaseError` (old code: `RuntimeError`
+from the finally) with correct final accounting; conn-loss with successful
+re-acquire releases the new conn exactly once.
+
+**Test-side fixes in the same commit:**
+
+- `app/database/workset_db.py`: `CREATE`/`ALTER TABLE worksets` now include
+  the raw-SQL columns the pipelines API uses (`type`, `pipeline_config`).
+- `tests/e2e/test_bulk_operations_e2e.py`: removed a `select_option("")`
+  that could never match — `renderStepCard()` in `bulk-editor.js` renders
+  the 7 action options with `set` preselected and no `value=""`
+  placeholder (timed out on every run).
+- `tests/e2e/test_entry_relations_playwright.py`: the complex-entry save
+  dispatched a synthetic `submit` event **and** called `requestSubmit()` —
+  a double submission that created two entries milliseconds apart; the
+  search fallback found one while the browser navigated for the other, and
+  the duplicate handler's delayed `window.location` raced the Act-2
+  `goto(.../edit)` → `ERR_ABORTED` (the server had actually returned 200).
+  Now a single `requestSubmit()` + `wait_for_url("**/entries/**status=saved*")`,
+  the same doctrine `create_simple_entry` already documented.
+- `tests/e2e/test_variant_deletion_e2e.py`: relation shape uses
+  `_component-lexeme` + a `variant-type` trait — the shape
+  `Entry.get_variant_relations` actually filters on.
+
+**Verification:** pool-accounting + retry + basic unit tests 30/30;
+`test_entry_relations_playwright.py` 2 consecutive full passes (~53s
+each); `test_bulk_operations_e2e.py` 19/19; `test_variant_deletion_e2e.py`
+5/5; full unit suite (xdist) **2533 passed, 6 skipped in 58s**. Full e2e
+suite re-run: **630 passed, 1 failed in 1158s (19:18)** — the sole failure
+was `test_entry_creation_from_search_e2e.py::test_create_entry_from_relation_search`.
+
+**Flake triage (relation_search):** passed in isolation (9.8s) and in every
+prior full-suite run → context-dependent race. `_relations.html` is included
+unconditionally (`entry_form.html:138`) and its Alpine `addItem()` does not
+depend on ranges — the `FODC0002 Resource 'ranges.lift-ranges' not found`
+errors in the captured log were incidental noise (a stale ranges-DB name
+left in the ranges service cache by an earlier test; caught server-side,
+page rendered fine — worth a follow-up, but not the failure cause). The
+failing branch was a **silent no-op click**: the test clicked
+`#add-relation-btn` as soon as `#entry-form` appeared in the server-rendered
+DOM — before Alpine bound `@click` — and under full-suite load hydration
+lagged the click. Fix: `wait_for_function` on `Alpine.$data` of the
+`[x-data^="entryRelations"]` component before clicking (same idiom as
+`test_entry_meta_e2e.py`), then `wait_for_selector('.relation-item')`
+instead of a fixed 500ms sleep; dropped the `if count > 0` guard that had
+masked the button-absent failure mode.
+
+**Final verification:** `test_entry_creation_from_search_e2e.py` 6/6;
+full e2e suite re-run: **631 passed, 0 failed in 1079s (17:59)** — green.

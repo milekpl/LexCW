@@ -51,13 +51,22 @@ def test_create_entry_from_relation_search(page: Page, app_url: str) -> None:
     page.locator(f"tr:has-text('{headword}') .edit-btn").first.click()
     page.wait_for_selector('#entry-form', state='visible', timeout=10000)
 
-    # Add a relation (Alpine-owned §16.2.2 — type select + ref text input)
-    if page.locator('#add-relation-btn').count() > 0:
-        page.click('#add-relation-btn')
-        page.wait_for_timeout(500)
+    # Wait for Alpine to hydrate the relations component BEFORE clicking:
+    # the form exists in the server-rendered DOM before Alpine binds
+    # @click, and under full-suite load a click before hydration is a
+    # silent no-op (observed flake: failed inside the 631-test suite,
+    # passed in isolation). Same idiom as test_entry_meta_e2e.py.
+    page.wait_for_function(
+        """() => {
+            const el = document.querySelector('[x-data^="entryRelations"]');
+            return !!(el && window.Alpine && window.Alpine.$data(el));
+        }""",
+        timeout=10000,
+    )
 
-    # Verify the Alpine relation item appeared
-    assert page.locator('.relation-item').count() > 0, "Relation item not added"
+    # Add a relation (Alpine-owned §16.2.2 — type select + ref text input)
+    page.click('#add-relation-btn')
+    page.wait_for_selector('.relation-item', state='visible', timeout=5000)
 
     # Fill target entry ref in the Alpine x-model input
     ref_input = page.locator('.relation-item input[type="text"]').first
