@@ -848,3 +848,46 @@ ValueError/TypeError → 500. All three parse sites (`/sketch/<lemma>`,
 
 **Verification:** #7 18/18; #6+#7 combined 36/36 (17.9 s, no fixture
 interference); no Jest coverage touches the changed JS file.
+
+---
+
+## Round 10 — e2e proposal #8: tools hub (COMMITTED)
+
+**Proposal #8 — tools hub + standalone tool pages e2e**
+(`tests/e2e/test_tools_pages_e2e.py`, **16 tests, all passing in 7.1 s**).
+
+Coverage: hub page loads and links every tool; `/tools/bulk-edit` and the legacy
+`/tools/batch-edit` both 302 → `/workbench/bulk-operations` (target renders);
+`/tools/validation` 302 → `/validation` (renders); `/tools/clear-cache` core
+action (302 back to hub + success/unavailable flash — backend-dependent);
+`/tools/pronunciation` panel renders; API: `POST /api/pronunciation/compress`
+expands parenthesised optional sounds (`kæt(s)` → `['kæt','kæts']`, verified
+against `app.services.ipa_service.process_and_split`) and rejects a body without
+`entries` (400); `POST /api/pronunciation/deduplicate` flags exact duplicates
+for the SAME lexeme (type `exact`) and does NOT flag different lexemes sharing
+an IPA; `POST /api/bulk/preview` gates (empty JSON → 400 `No JSON data provided`;
+no matched/provided ids → 400 `No entries matched or provided`) — destructive
+bulk endpoints (`/pipeline`, `/rollback`) intentionally not exercised; auth gate
+(anon HTML → 302 login w/ `next=`, anon API → 401). UI tests use the
+authenticated `page` fixture: hub list-group links visible; Compress tab flow
+(fill `#compressInput` → click → `#compressResults` renders both variants).
+
+**App bug exposed and fixed (3rd production bug found by the e2e series):**
+
+3. **`{% block scripts %}` missing from `app/templates/base.html` — silent
+   script drop.** `base.html` defined `title`/`extra_css`/`content`/`extra_js`
+   but never a `scripts` block, while `app/templates/tools/pronunciation.html`
+   and `app/templates/import_mapping_form.html` both put ALL their inline JS in
+   `{% block scripts %}`. Jinja silently discards child blocks with no base
+   counterpart → the pronunciation page's Analyze/Compress/Deduplicate buttons
+   were dead in production (`PAGEERROR: runCompress is not defined`, probe
+   evidence), as was the import-mapping form's JS. Fixed by adding
+   `{% block scripts %}{% endblock %}` after `extra_js` (with a warning
+   comment). Verified: probe renders the full results table post-fix;
+   `tests/integration/test_tools_page.py` +
+   `test_pronunciation_and_dynamic_ranges.py` 6/6 pass.
+
+Notes: the gate test needed `allow_redirects=False` (requests follows the 302
+to the login page, masking the raw status); the hub UI test scopes link
+assertions to `.list-group` because the nav dropdown links to the same tools
+(strict-mode violation otherwise).
