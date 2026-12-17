@@ -215,7 +215,14 @@ class SpreadsheetEditor {
         `;
 
         try {
-            const url = `/api/entries?page=${this.currentPage}&per_page=50&filter_text=${encodeURIComponent(this.searchQuery)}&sort_by=${this.sortField}&sort_order=${this.sortDir}`;
+            // Backend contract (additional_api.list_entries in app/routes/api_routes.py)
+            // uses limit/offset. The old page/per_page params were silently ignored,
+            // so every fetch fell back to limit=10, offset=0: the grid showed only the
+            // first 10 entries and pagination re-fetched page 1 forever (e2e proposal #9).
+            // The POS column sorts under the backend's "part_of_speech" whitelist name;
+            // unrecognized sort fields fall back to lexical_unit server-side.
+            const sortField = this.sortField === 'pos' ? 'part_of_speech' : this.sortField;
+            const url = `/api/entries?limit=50&offset=${(this.currentPage - 1) * 50}&filter_text=${encodeURIComponent(this.searchQuery)}&sort_by=${sortField}&sort_order=${this.sortDir}`;
             const response = await fetch(url);
 
             if (!response.ok) throw new Error(`HTTP ${response.status}`);

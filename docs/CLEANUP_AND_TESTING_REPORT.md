@@ -891,3 +891,64 @@ Notes: the gate test needed `allow_redirects=False` (requests follows the 302
 to the login page, masking the raw status); the hub UI test scopes link
 assertions to `.list-group` because the nav dropdown links to the same tools
 (strict-mode violation otherwise).
+
+## Round 11 — e2e proposal #9: spreadsheet, analytics, data quality (COMMITTED)
+
+New file `tests/e2e/test_analytics_spreadsheet_e2e.py` — **18 tests, 18/18
+pass in ~15.6s** against the live server + gold BaseX DB (3 entries:
+cat/dog/run). Coverage:
+
+- `GET /api/entries` (`additional_api.list_entries`, app/routes/api_routes.py)
+  — envelope keys (`entries`/`total`/`total_count`/`limit`/`offset`), documented
+  defaults (limit=10, offset=0), explicit `limit`/`offset` honoured (offset past
+  end → empty page, total unchanged), `filter_text` narrows to the matching
+  entry, `sort_by=lexical_unit&sort_order=desc` reorders run→dog→cat.
+- `POST /api/bulk/batch-update` (the spreadsheet's save path) — a cell edit
+  **persists to BaseX** (re-read through the API shows the new headword only);
+  empty payloads → 400 (`Missing required updates payload` /
+  `Updates list cannot be empty`); typo'd change key → per-item
+  `No recognized change fields` error with the entry untouched (the B4
+  allowlist guard); unknown entry id → `Entry ... not found` item error.
+  Partial failures correctly answer **207 Multi-Status** (documented B4
+  contract, app/api/bulk_operations.py:717-721) — tests assert it.
+- Spreadsheet UI (authenticated `page` fixture) — grid renders the 3 gold
+  entries; the grid fetch uses the backend's parameter names (regression for
+  bug #4 below); the debounced search box filters the grid to 1 row; and the
+  headline flow — dblclick cell → type → Enter → Save → **full page reload** —
+  the edit survives (proves the write reached BaseX).
+- `GET /api/revisions/stats` — full envelope (`timespan`, `total_revisions`,
+  `unique_entries_touched`, `unique_users`, `by_field`, `timeline`,
+  `top_edited_entries`, `top_editors`); the analytics page replaces its "—"
+  stat placeholders once the fetch resolves.
+- `/data-quality` — metrics render from the gold DB (no "Could not load
+  quality metrics" flash; totals card shows 3 entries).
+- `/corpus-management` — renders with the Lucene service absent (defaults).
+- Auth gate — anon HTML → 302 login (all four pages); anon API → 401.
+
+**App bug exposed and fixed (4th production bug found by the e2e series):**
+
+4. **Spreadsheet grid sent `page`/`per_page`; backend reads `limit`/`offset` —
+   grid silently capped at 10 rows, pagination dead.**
+   `app/static/js/spreadsheet-editor.js` (`loadGridData`) fetched
+   `/api/entries?page=N&per_page=50&...`, but the real handler
+   (`additional_api.list_entries`) reads `limit` (default **10**) / `offset`
+   (default 0) / `sort_by` / `sort_order` / `filter_text`. Every fetch
+   therefore returned the first 10 entries regardless of page, while the JS
+   computed `totalPages` from `ceil(total/50)` — with a large dictionary the
+   grid showed only 10 rows and every page click re-fetched page 1. Fixed in
+   the JS (the backend contract is older and documented): the fetch now sends
+   `limit=50&offset=(currentPage-1)*50`. Also mapped the POS column's
+   `sort_by=pos` → the backend whitelist name `part_of_speech` (unknown fields
+   silently fall back to lexical_unit server-side). Regression test
+   `test_grid_fetches_with_backend_param_names` captures the actual request URL
+   via `page.expect_request` and asserts `limit=50`/`offset=0` and no
+   `per_page`.
+
+Observations (no code change): backend `filter_text` is headword-oriented, not
+a naive substring (filtering "cat" does not match "domesticated" in another
+entry's gloss); snapshotting an unknown entry logs and skips (no crash), and
+`snapshot_recorded` is true only when real pre-op snapshots exist (rollback-able).
+
+Test-side lessons: naive substring matching in assertions hit the
+"domesti**cat**ed" trap — use word-boundary regexes; partial-failure batch
+paths must assert 207, not 200.
