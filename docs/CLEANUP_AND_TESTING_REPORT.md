@@ -812,3 +812,39 @@ cookies into **every** call to the app unless the caller passes an explicit
    form/API POSTs need no token plumbing here.
 
 **Verification:** #6 18/18 (9.5 s, real server + BaseX); #4 19/19; #5 15/15.
+
+### Round 9 — E2E coverage proposal #7 + two word-sketch browser bugs found and fixed
+
+**Proposal #7 — word-sketch browser e2e** (`tests/e2e/test_word_sketch_browser_e2e.py`,
+18 tests, 12.6 s; 36/36 when run together with #6): the real backing service is an
+external Lucene app (`LUCENE_WORD_SKETCH_URL`), so the tests inject a duck-typed
+fake via the documented injection points (`get_ws_client()` prefers
+`current_app.word_sketch_client`; `get_enrichment_service()` prefers
+`current_app.enrichment_service`). Coverage: `/status`, `/relations` (available +
+503 unavailable), `/sketch/<lemma>` (relation grouping, logDice 2-dp rounding,
+`examples[:2]` truncation vs full `total_examples`, POS filter, limit clamping
+to 100, garbage numerics → 400, blank lemma → 400, unavailable → 503),
+`POST /sketch/query` (validation, garbage numerics, 503), `/enrich/<lemma>/examples`
+(shape + limit 400), anonymous gate (401 API / redirect `/browser`), and the UI:
+badge "Service Available", search renders the collocation grid (tabs + items +
+stats line), POS filter narrows to 2 of 4, unavailable state, custom-query panel.
+
+**App bugs exposed by the new coverage (both fixed):**
+
+1. **Custom query button was dead (JS/route mismatch).**
+   `app/static/js/word-sketch-browser.js:219` POSTed to `/api/word-sketch/query`,
+   but the backend route is `POST /api/word-sketch/sketch/query`
+   (`app/api/word_sketch_api.py:454`) → every custom query 404'd. Fixed the URL.
+2. **"0 matches found" on success.** `renderCustomResults` read `data.count`,
+   but the handler returns `total` (`word_sketch_api.py` custom_query response)
+   → the stats line always showed 0 matches. Fixed to `data.total`.
+
+**Robustness fix (same area):** `min_logdice`/`limit` query params and JSON body
+fields were parsed with bare `float()`/`int()` — garbage input (e.g.
+`?limit=xyz`, `{"limit": "abc"}`, explicit `null`) raised unhandled
+ValueError/TypeError → 500. All three parse sites (`/sketch/<lemma>`,
+`POST /sketch/query`, `/enrich/<lemma>/examples`) now return 400
+`json_error(...)` on bad numerics. Regression-tested in the new file.
+
+**Verification:** #7 18/18; #6+#7 combined 36/36 (17.9 s, no fixture
+interference); no Jest coverage touches the changed JS file.

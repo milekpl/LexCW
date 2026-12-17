@@ -232,7 +232,10 @@ def get_examples_with_translations(lemma: str):
 
     collocate = request.args.get('collocate')
     # Bounds checking for limit (max 100)
-    raw_limit = int(request.args.get('limit', 10))
+    try:
+        raw_limit = int(request.args.get('limit', 10))
+    except (TypeError, ValueError):
+        return json_error("limit must be a number", 400)
     limit = min(max(1, raw_limit), 100)
 
     service = get_enrichment_service()
@@ -407,9 +410,13 @@ def get_word_sketch(lemma: str):
 
     lemma = lemma.strip().lower()
     pos = request.args.get('pos')
-    min_logdice = float(request.args.get('min_logdice', 0))
-    # Bounds checking for limit (max 100)
-    raw_limit = int(request.args.get('limit', 10))
+    try:
+        min_logdice = float(request.args.get('min_logdice', 0))
+        # Bounds checking for limit (max 100)
+        raw_limit = int(request.args.get('limit', 10))
+    except (TypeError, ValueError):
+        # Garbage numeric query params used to raise an unhandled ValueError -> 500
+        return json_error("min_logdice and limit must be numbers", 400)
     limit = min(max(1, raw_limit), 100)
 
     client = get_ws_client()
@@ -486,9 +493,12 @@ def custom_query():
     if not lemma or not pattern:
         return json_error("lemma and pattern are required")
 
-    min_logdice = float(data.get('min_logdice', 0))
-    # Bounds checking for limit (max 100)
-    raw_limit = int(data.get('limit', 50))
+    try:
+        min_logdice = float(data.get('min_logdice') or 0)
+        # Bounds checking for limit (max 100)
+        raw_limit = int(data.get('limit') or 50)
+    except (TypeError, ValueError):
+        return json_error("min_logdice and limit must be numbers", 400)
     limit = min(max(1, raw_limit), 100)
 
     client = get_ws_client()

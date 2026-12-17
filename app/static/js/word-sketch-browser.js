@@ -216,7 +216,8 @@ class WordSketchBrowser {
         try {
             const minLogdice = parseFloat(this.minLogdiceSlider.value);
             const limit = parseInt(this.limitSelect.value, 10);
-            const response = await fetch(`${this.apiBase}/query`, {
+            // Backend route is POST /api/word-sketch/sketch/query (word_sketch_api.py)
+            const response = await fetch(`${this.apiBase}/sketch/query`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -277,7 +278,8 @@ class WordSketchBrowser {
 
         this.resultLemma.querySelector('span').textContent = lemma + ' (Custom Query)';
         this.resultPos.textContent = '';
-        this.resultStats.textContent = `${data.count || 0} matches found`;
+        // /sketch/query returns `total`, not `count` (word_sketch_api.py custom_query)
+        this.resultStats.textContent = `${data.total || 0} matches found`;
 
         // Render custom results
         let html = `
