@@ -335,7 +335,6 @@ FLASK_ENV=testing
 - `.github/workflows/ci-cd.yml` - CI/CD pipeline
 - `docker-compose.yml` - Multi-service development environment
 - `validation_rules.json` - Centralized validation rules
-- `endpoint_definitions.json` - API endpoint documentation
 
 ## Important Notes
 

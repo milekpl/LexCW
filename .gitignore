@@ -122,3 +122,10 @@ ipa_report_unk_entries.txt
 # cleanup 2026-12-17: untracked agent-tool config + local scratch dir
 reasonix.toml
 scratch/
+
+# cleanup 2026-12-18: generated artifacts + data exports (regenerate via scripts/ipa_training/)
+triples.json
+triples.ambiguous.json
+
+# tool state (regenerates)
+.reasonix/
